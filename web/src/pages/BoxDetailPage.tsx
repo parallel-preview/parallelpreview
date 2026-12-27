@@ -37,7 +37,7 @@ import { BoxWaking } from '../components/boxes/BoxWaking';
 import type { BoxAwake } from '../lib/boxWake';
 import { reviewSettled } from '../lib/reviewSettled';
 import { useReviewTwin } from '../lib/reviewTwin';
-import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { PastTwinPicks, TwinPicks } from '../components/boxes/TwinPicks';
 
 // Each row of the box page's "⋯" menu: same text size and spacing as home's gear menu
 const menuItem = 'px-3 py-2 text-[0.875rem]';
@@ -88,17 +88,19 @@ export function BoxDetailPage({ box, token, onReload, awake }: { box: BoxSummary
   const feedbackReviewId = (passed ? '' : box.review?.id) || box.feedbackReviewId;
   const composer = useReportComposer({ token, target: reportTarget, draftKey: reportDraftKey(tenantId, box.id), reviewId: feedbackReviewId, guest,
     onSent: () => void Promise.allSettled([onReload(), timeline.reload()]) });
-  // Review twin: on every handover it uses this version alongside you and puts what it finds into "your report" (lib/reviewTwin). Testers from a link sent out for testing don't get one
-  const twinStatus = useReviewTwin({ token, boxId: box.id, reviewId: feedbackReviewId, draftKey: reportDraftKey(tenantId, box.id), enabled: !tester,
-    label: (step) => t('twinSource', { n: step }) });
+  // Review twin: on every handover it uses this version alongside you; the points it picked are in that version's AI round, apart from "your report" (lib/reviewTwin). Testers from a link sent out for testing don't get one
+  const twinReviewId = box.review?.id || box.feedbackReviewId;
+  const twin = useReviewTwin({ token, boxId: box.id, reviewId: twinReviewId, enabled: !tester, sendable: !!feedbackReviewId, guest,
+    onSent: () => void Promise.allSettled([onReload(), timeline.reload()]) });
   const running = useBoxRunning(box.id, box.status === 'ready' || box.status === 'takeover');
   const [observedStarts, setObservedStarts] = useState<string[]>([]);
   useEffect(() => {
     const starts = running?.foreground?.filter((work) => work.running).map((work) => work.startedAt) || [];
     if (starts.length) setObservedStarts((old) => [...new Set([...old, ...starts])].slice(-200));
   }, [running]);
-  const history = withSentReceipt(reportReceipts(timeline.messages), composer.receipt);
-  const rounds = reviewRounds(timeline.items, history, running, observedStarts, passed ? 'passed' : composer.hasReports || !!feedbackReviewId ? 'write' : undefined);
+  const history = withSentReceipt(withSentReceipt(reportReceipts(timeline.messages), composer.receipt), twin.receipt);
+  const rounds = reviewRounds(timeline.items, history, running, observedStarts, passed ? 'passed' : composer.hasReports || !!feedbackReviewId ? 'write' : undefined, twinReviewId)
+    .map((round) => twin.open && round.kind === 'ai' && round.reviewId === twinReviewId ? { ...round, badge: twin.findings.length } : round);
   const act = async (fn: () => Promise<void>) => {
     if (busy) return; setBusy(true); setError('');
     try { await fn(); } catch (err) { setError(err instanceof Error ? err.message : t('reviewSaveFailed')); }
@@ -177,16 +179,19 @@ export function BoxDetailPage({ box, token, onReload, awake }: { box: BoxSummary
         discardConfirm={t('reviewDiscardConfirm')} passedHint={guest ? t('reviewPassedFollow') : undefined}
         senders={guest ? undefined : tenantId} askName={guest && !deviceAccountToken()}
         sendLabel={tester ? t('testerSend') : undefined}
-        draftStatus={twinStatus === 'testing' ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="twin-running"><LoadingSpinner className="size-4" />{t('twinRunning')}</p> : undefined}
         sendHint={tester ? t(box.publish && box.publish.rewardKind !== 'none' ? 'testerSendHintReward' : 'testerSendHint')
           : box.review?.conversation ? t(sendWhereKey(box.review.conversation.client), { name: conversationApps[box.review.conversation.client]?.name || t('reportConversationAi') }) : undefined}
         dictation={{ token, context: () => ({ window: boxTitle(box, box.id), screen: boxScreen({ goal: box.goal }) }) }}
         secondaryAction={waiting && !tester && <Button variant="outline" className="h-11 flex-1" disabled={busy || composer.hasReports} onClick={() => void act(async () => { await api.finishReview(token, box.id, box.review?.id); reviewSettled(); await onReload(); })}>{t('boxesReviewDone')}</Button>}
         renderAiRound={(round) => {
-          // The AI section shows only the AI's self-tests before handover (newest first); the commands, uploads and builds it ran aren't listed
+          // The AI section starts with what the review twin picked on this round's version (a handover link covers its own version only), then
+          // the AI's self-tests before handover (newest first); the commands, uploads and builds it ran aren't listed
+          const sent = round.receipts[0];
           const tests = round.items.filter(isSelfTest).map(selfTestOf).reverse();
           return <div className="flex flex-col gap-6">
             {round.working && <p role="status" className="text-sm text-muted-foreground">{t('reviewAIWorking')}</p>}
+            {round.reviewId && (round.reviewId === twinReviewId ? <TwinPicks twin={twin} boxId={box.id} receipt={sent} byOther={guest} />
+              : !guest && <PastTwinPicks key={round.reviewId} token={token} boxId={box.id} reviewId={round.reviewId} receipt={sent} byOther={guest} />)}
             {tests.map((test) => <SelfTestView key={test.key} test={test}
               onOpenStep={(step) => { pushLayer(); setViewing({ test: test.key, media: mediaKey(test.key, step.index) }); }} />)}
             {tests.length === 0 && <p className="text-sm text-muted-foreground" data-testid="self-test-none">{t(round.working ? 'selfTestPending' : 'selfTestNone')}</p>}

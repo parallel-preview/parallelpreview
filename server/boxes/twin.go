@@ -3,9 +3,12 @@ package boxes
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
@@ -21,9 +24,10 @@ import (
 // It knows how the owner reviews (twin_rules, learned in twin_learn.go), what the owner said while this was being
 // made (twin_corpus rows of this box or its drafts, each with the AI message it replied to) and what they said about
 // earlier versions (box_messages); twin.TwinPrompt puts that together. It goes through the version the way the owner
-// does and then says what they would send back; nothing means it passes. What it picks (twin_findings) shows in that
-// version's report, where the owner removes what they do not want and sends the rest with their own. What they removed
-// is remembered: it is not raised again on this line of work, and the persona learns from it (settleTwinPoints).
+// does and then says what they would send back; nothing means it passes. What it picks (twin_findings) shows with the AI's
+// side of that version, apart from the owner's own report. The owner ticks the points to change and sends those
+// (sendTwin): they reach the AI as a report of the twin's own (SenderTwin). What the owner saw and did not send is
+// remembered: it is not raised again on this line of work, and the persona learns from it (settleTwinPoints).
 // tenants.twin_off turns it off for every box.
 
 // afterReview is the background work after a hand-over: the review twin uses the version, and when the box was sent
@@ -158,12 +162,12 @@ func (s *Store) twinLine(ctx context.Context, tenantID, boxID string) ([]twin.Li
 }
 
 // twinRounds are the reports the owner sent on this box's earlier versions and its drafts, oldest first, each with what
-// was read from its pictures.
+// was read from its pictures. The twin's own reports are not among them.
 func (s *Store) twinRounds(ctx context.Context, tenantID, boxID string) ([]twin.Round, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT text, ARRAY(SELECT n.saw || ' → ' || n.want FROM twin_corpus c JOIN twin_notes n ON n.corpus_id = c.id
 				WHERE c.tenant_id=$1 AND c.kind='report' AND c.report_id <> '' AND c.report_id = m.report_id ORDER BY n.position)
-		FROM (SELECT text, report_id, at FROM box_messages WHERE tenant_id=$1 AND sender='human'
-			AND (box_id=$2 OR design_id IN (SELECT id FROM designs WHERE tenant_id=$1 AND box_id=$2)) ORDER BY at DESC LIMIT $3) m ORDER BY at`, tenantID, boxID, twin.RoundsMax)
+		FROM (SELECT text, report_id, at FROM box_messages WHERE tenant_id=$1 AND sender='human' AND COALESCE(report->'from'->>'kind','') <> $4
+			AND (box_id=$2 OR design_id IN (SELECT id FROM designs WHERE tenant_id=$1 AND box_id=$2)) ORDER BY at DESC LIMIT $3) m ORDER BY at`, tenantID, boxID, twin.RoundsMax, SenderTwin)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +207,8 @@ type twinFindingView struct {
 	Step     int    `json:"step"`
 	Text     string `json:"text"`
 	ImageURL string `json:"imageUrl,omitempty"`
+	// Outcome is what the owner did with it: sent to the AI, removed (seen and not sent), or empty while undecided.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // getTwin returns how far the twin got on a version and what it picked: the link's own version for someone who came
@@ -244,7 +250,7 @@ func (a *REST) getTwin(c *gin.Context) {
 		WriteError(c, err)
 		return
 	}
-	rows, err := a.svc.store.db.QueryContext(ctx, `SELECT id, step, text, image_key FROM twin_findings WHERE review_id=$1 ORDER BY position`, reviewID)
+	rows, err := a.svc.store.db.QueryContext(ctx, `SELECT id, step, text, image_key, outcome FROM twin_findings WHERE review_id=$1 ORDER BY position`, reviewID)
 	if err != nil {
 		WriteError(c, err)
 		return
@@ -254,7 +260,7 @@ func (a *REST) getTwin(c *gin.Context) {
 	for rows.Next() {
 		var f twinFindingView
 		var key string
-		if err := rows.Scan(&f.ID, &f.Step, &f.Text, &key); err != nil {
+		if err := rows.Scan(&f.ID, &f.Step, &f.Text, &key, &f.Outcome); err != nil {
 			WriteError(c, err)
 			return
 		}
@@ -265,13 +271,117 @@ func (a *REST) getTwin(c *gin.Context) {
 		}
 		findings = append(findings, f)
 	}
-	if len(findings) > 0 {
-		// from here on these points are in the report the owner is writing: the ones not sent were removed (settleTwinPoints)
-		if _, err := a.svc.store.db.ExecContext(ctx, `UPDATE twin_findings SET shown_at=now() WHERE review_id=$1 AND shown_at IS NULL`, reviewID); err != nil {
-			log.Printf("[twin] save that %s was seen: %v", reviewID, err)
-		}
-	}
 	c.JSON(http.StatusOK, gin.H{"reviewId": reviewID, "status": status, "error": errText, "findings": findings})
+}
+
+// twinPointsIn is the version and the points a request on the twin's points is about. ok is false when it was answered:
+// a tester the box was sent out to has no part in the owner's twin, and a handover link covers its own version.
+func (a *REST) twinPointsIn(c *gin.Context) (b *Box, reviewID string, points []string, ok bool) {
+	if b = a.ownedBox(c); b == nil {
+		return nil, "", nil, false
+	}
+	g, guest := reviewGuest(c.Request.Context())
+	if guest && g.publishID != "" {
+		WriteError(c, userErr(http.StatusForbidden, "this is the box owner's review twin"))
+		return nil, "", nil, false
+	}
+	var in struct {
+		ReviewID string   `json:"reviewId"`
+		Points   []string `json:"points"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil || in.ReviewID == "" {
+		WriteError(c, userErr(http.StatusBadRequest, "reviewId is required"))
+		return nil, "", nil, false
+	}
+	if guest && !g.covers(in.ReviewID) {
+		WriteError(c, userErr(http.StatusForbidden, "review access is for another review"))
+		return nil, "", nil, false
+	}
+	return b, in.ReviewID, in.Points, true
+}
+
+// seeTwin: the person has the twin's points on a version in front of them. From here on, one they do not send is one
+// they do not want (settleTwinPoints).
+func (a *REST) seeTwin(c *gin.Context) {
+	b, reviewID, _, ok := a.twinPointsIn(c)
+	if !ok {
+		return
+	}
+	if _, err := a.svc.store.db.ExecContext(c.Request.Context(), `UPDATE twin_findings f SET shown_at=now() FROM twin_runs r
+		WHERE r.review_id = f.review_id AND r.tenant_id=$1 AND r.box_id=$2 AND f.review_id=$3 AND f.shown_at IS NULL`, b.TenantID, b.ID, reviewID); err != nil {
+		WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// sendTwin hands the points the person ticked to the AI, as a report of the twin's own; the ones left unticked are
+// thrown out. A version's points are sent once.
+func (a *REST) sendTwin(c *gin.Context) {
+	b, reviewID, points, ok := a.twinPointsIn(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	by := a.svc.store.reportSender(ctx, a.reportAccount(c), nil)
+	if err := a.svc.sendTwinPoints(ctx, b, reviewID, points, by); err != nil {
+		WriteError(c, err)
+		return
+	}
+	a.reportSent(c, reportTarget{tenantID: b.TenantID, box: b}, twinReportID(reviewID))
+}
+
+// twinReportID is the report the twin's points on this version go to the AI in: one per version.
+func twinReportID(reviewID string) string { return "twin-" + reviewID }
+
+func (s *Service) sendTwinPoints(ctx context.Context, b *Box, reviewID string, points []string, by *ReportSender) error {
+	rows, err := s.store.db.QueryContext(ctx, `SELECT f.id, f.step, f.text, f.image_key FROM twin_findings f JOIN twin_runs r ON r.review_id = f.review_id
+		WHERE r.tenant_id=$1 AND r.box_id=$2 AND f.review_id=$3 ORDER BY f.position`, b.TenantID, b.ID, reviewID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	report := HumanReport{ID: twinReportID(reviewID), ReviewID: reviewID, From: &ReportSender{Kind: SenderTwin},
+		Notes: []json.RawMessage{}, Recordings: []json.RawMessage{}, Files: map[string]ReportFile{}}
+	var images []MessageImage
+	var sent []string
+	for rows.Next() {
+		var id, text, key string
+		var step int
+		if err := rows.Scan(&id, &step, &text, &key); err != nil {
+			return err
+		}
+		if !slices.Contains(points, id) {
+			continue
+		}
+		note := map[string]any{"id": twinNotePrefix + id, "text": text, "source": map[string]any{"kind": "attachment", "label": fmt.Sprintf("Review twin · step %d", step)}}
+		if key != "" {
+			name := fmt.Sprintf("point_%d", len(sent))
+			report.Files[name] = ReportFile{Key: key, ContentType: "image/png"}
+			note["image"] = name
+			if len(images) < 4 {
+				images = append(images, MessageImage{Key: key, ContentType: "image/png"})
+			}
+		}
+		raw, _ := json.Marshal(note)
+		report.Notes = append(report.Notes, raw)
+		sent = append(sent, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(sent) == 0 {
+		return userErr(http.StatusBadRequest, "tick at least one of the twin's points on this version")
+	}
+	_, inserted, summary, err := s.commitReport(ctx, reportTarget{tenantID: b.TenantID, box: b}, &report, images, 0)
+	if err != nil || !inserted {
+		return err
+	}
+	s.settleTwinPoints(context.WithoutCancel(ctx), b.TenantID, b.ID, reviewID, sent, ownWords(b.TenantID, by))
+	s.recordNow(ctx, b, eventFields{Kind: EventSay, Summary: summary, Actor: ActorHuman})
+	s.MarkReviewOpened(ctx, b, reviewID, ReviewOpenedReport)
+	log.Printf("[twin] handed %d points to the AI tenant=%s box=%s review=%s", len(sent), b.TenantID, b.ID, reviewID)
+	return nil
 }
 
 // getTwinSettings is the review twin's part of the settings: on or off, and the rules it learned, each with the
@@ -301,13 +411,13 @@ func (a *REST) getTwinSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"on": !off, "rules": rules})
 }
 
-// twinRemovedLabels is the line under the words of a rule's source that is a point the owner removed.
+// twinRemovedLabels is the line under the words of a rule's source that is a point the owner did not send.
 var twinRemovedLabels = map[string]string{
-	lang.ZhHant: "驗收分身挑的，你刪掉了",
-	lang.En:     "Raised by your review twin, deleted by you",
-	lang.Ja:     "検収の分身が挙げ、あなたが削除",
-	lang.Ko:     "검수 분신이 짚었고, 당신이 삭제함",
-	lang.Vi:     "Bản sao kiểm thử nêu ra, bạn đã xóa",
+	lang.ZhHant: "驗收分身挑的，你沒送",
+	lang.En:     "Raised by your review twin, not sent by you",
+	lang.Ja:     "検収の分身が挙げ、あなたは送らなかった",
+	lang.Ko:     "검수 분신이 짚었지만, 당신이 보내지 않음",
+	lang.Vi:     "Bản sao kiểm thử nêu ra, bạn không gửi",
 }
 
 func (a *REST) putTwinSettings(c *gin.Context) {
@@ -341,6 +451,8 @@ func (a *REST) deleteTwinRule(c *gin.Context) {
 
 func (a *REST) registerTwin(v1 gin.IRouter) {
 	v1.GET("/boxes/:id/twin", a.getTwin)
+	v1.POST("/boxes/:id/twin/seen", a.seeTwin)
+	v1.POST("/boxes/:id/twin/send", a.sendTwin)
 	v1.GET("/twin", a.getTwinSettings)
 	v1.PUT("/twin", a.putTwinSettings)
 	v1.DELETE("/twin/rules/:ruleId", a.deleteTwinRule)

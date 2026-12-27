@@ -242,6 +242,9 @@ export const api = {
   saveTesterAccount: (token: string, id: string, testerId: string, claim: string, account: CashAccount) =>
     request<{ ok: true }>(endpoints.publishTester(id, testerId, 'account'), { method: 'POST', body: { claim, ...account }, token }),
   reviewTwin: (token: string, id: string, reviewId?: string) => request<ReviewTwin>(endpoints.boxTwin(id, reviewId), { token }),
+  seeTwin: (token: string, id: string, reviewId: string) => request<{ ok: true }>(endpoints.boxTwinSeen(id), { method: 'POST', body: { reviewId }, token }),
+  sendTwin: (token: string, id: string, reviewId: string, points: string[]) =>
+    request<{ reportId: string; receiptToken?: string }>(endpoints.boxTwinSend(id), { method: 'POST', body: { reviewId, points }, token }),
   twinSettings: (token: string) => request<TwinSettings>(endpoints.twin, { token }),
   setTwin: (token: string, on: boolean) => request<TwinSettings>(endpoints.twin, { method: 'PUT', body: { on }, token }),
   deleteTwinRule: (token: string, id: string) => request<TwinSettings>(endpoints.twinRule(id), { method: 'DELETE', token }),

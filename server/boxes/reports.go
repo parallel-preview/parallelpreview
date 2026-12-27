@@ -182,6 +182,13 @@ func reviewFeedbackText(summary string) string {
 		"with no draft (sandbox_draft) or approval question first; draw a draft only when this feedback asks for one.", summary)
 }
 
+// twinFeedbackText is the line the review twin's points give the AI; senderNote says whose they are.
+func twinFeedbackText(summary string) string {
+	return fmt.Sprintf("Review feedback: %s. Read the attached report and its pictures: "+
+		"change the build as asked, try it, then hand the next version over with sandbox_review, "+
+		"with no draft (sandbox_draft) or approval question first.", summary)
+}
+
 // reviewPassedText is the line given to the AI when the person presses "Done with this": this version passes as it is, nothing to change, no next version needed.
 const reviewPassedText = "Review passed: the person tried this version and pressed Done with this, passing it as it is with no changes asked. " +
 	"It needs no next version."
@@ -410,7 +417,7 @@ func (a *REST) reportAccepted(c *gin.Context, t reportTarget, reportID string) {
 // and writes box_messages. A tester report from a published link is stored as sender='tester', creating that tester or appending to their
 // existing entry; organize is the tester to start organizing (empty if already organizing: that pass picks this one up). inserted false means
 // the same report was already accepted (a resend). Both reports sent from the app (acceptReport) and organized published-test findings handed
-// straight to the AI (sendFindingsToAI) go through here.
+// straight to the AI (sendFindingsToAI) and the points ticked among the review twin's (sendTwinPoints) go through here.
 func (s *Service) commitReport(ctx context.Context, t reportTarget, report *HumanReport, images []MessageImage, replayPending int) (organize string, inserted bool, summary string, err error) {
 	imageJSON, _ := json.Marshal(images)
 	if images == nil {
@@ -497,8 +504,11 @@ func (s *Service) commitReport(ctx context.Context, t reportTarget, report *Huma
 		summary = fmt.Sprintf("%d annotated notes and %d recordings", len(report.Notes), len(report.Recordings))
 	}
 	text := reviewFeedbackText(summary)
-	if design != nil {
+	switch {
+	case design != nil:
 		text = design.feedbackText(summary)
+	case report.From != nil && report.From.Kind == SenderTwin:
+		text = twinFeedbackText(summary)
 	}
 	text += senderNote(report.From, t.tenantID)
 	if replayPending > 0 {

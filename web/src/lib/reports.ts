@@ -10,7 +10,9 @@ import { deviceAccountToken, guestFrom, sendsAsGuest } from './reportSender';
 // Sends this device's review draft (the shell SDK's recorded report) to the reports of a box or a design (target).
 // reviewId is the round this report is about: the handover id, or the dsn_ id of a design version (a design's
 // "human" rounds are grouped under each version by it).
-export interface ReportReceipt { id: string; at: string; deliveredAt?: string | null; boxId?: string; designId?: string; receiptToken?: string; reviewId?: string; text: string; noteCount: number; recordingCount: number; tester?: TesterReceipt }
+export interface ReportReceipt { id: string; at: string; deliveredAt?: string | null; boxId?: string; designId?: string; receiptToken?: string; reviewId?: string; text: string; noteCount: number; recordingCount: number; tester?: TesterReceipt;
+  // The points the review twin picked that the person ticked: belongs to the AI round of that version
+  twin?: boolean }
 // Sent through a link shared out for testing: the report goes to the sender, and the reply is the tester's own record
 // and claim code (for signing in later to collect credits or leave a cash account) and the reward
 export interface TesterReceipt { id: string; claim: string; rewardKind: RewardKind; rewardAmount: number }

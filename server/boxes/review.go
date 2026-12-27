@@ -338,7 +338,7 @@ func (s *Service) FinishReview(ctx context.Context, b *Box, reviewID string, fro
 	log.Printf("[review] passed tenant=%s box=%s review=%s", b.TenantID, b.ID, r.ID)
 	if ownWords(b.TenantID, from) {
 		// passed as it is: what the review twin picked and the owner did not send is what they do not mind
-		s.settleTwinPoints(context.WithoutCancel(ctx), b.TenantID, b.ID, r.ID, nil)
+		s.settleTwinPoints(context.WithoutCancel(ctx), b.TenantID, b.ID, r.ID, nil, true)
 	}
 	return r, nil
 }

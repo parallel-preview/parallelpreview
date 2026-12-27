@@ -471,9 +471,10 @@ export interface BoxMessageImage {
   url: string;
 }
 
-// Who sent the report (recorded by the server on receipt, lib/reportSender.ts): a signed-in account, or a signed-out visitor using a link
+// Who sent the report (recorded by the server on receipt, lib/reportSender.ts): a signed-in account, or a signed-out visitor using a link;
+// twin: the points the review twin picked that the person ticked (lib/reviewTwin.ts)
 export interface ReportFrom {
-  kind: 'account' | 'guest';
+  kind: 'account' | 'guest' | 'twin';
   tenantId?: string;
   name?: string;
   guestId?: string;
@@ -491,7 +492,7 @@ export interface SentReport {
   // A transcript line with to: 'product' was said to the product, not to the AI.
   recordings: Array<{ id: string; video?: string; audio?: string; replay?: string; replayVideo?: 'pending' | 'failed'; videoHasAudio?: boolean; durationMs: number; transcript?: Array<{ startMs: number; endMs: number; text: string; to?: 'product' }> }>;
   files?: Record<string, { url: string; contentType: string }>;
-  // Who sent it (recorded by the server on receipt): an account or a visitor
+  // Who sent it (recorded by the server on receipt): an account, a visitor or the review twin
   from?: ReportFrom;
 }
 
@@ -652,6 +653,8 @@ export interface TwinFinding {
   step: number;
   text: string;
   imageUrl?: string;
+  // What the person did with it: sent to the AI, or removed (left unticked); absent while undecided
+  outcome?: 'sent' | 'removed';
 }
 
 // The review twin section in settings: the switch and the rules it learned (one per line, with the original words and source)

@@ -129,7 +129,7 @@ func reviewAccessAllowed(method, route string) bool {
 	}
 	if method == http.MethodPost {
 		switch route {
-		case "/v1/boxes/:id/reports", "/v1/boxes/:id/review/done", "/v1/boxes/:id/view-token", "/v1/boxes/:id/wake", "/v1/transcription/token":
+		case "/v1/boxes/:id/reports", "/v1/boxes/:id/review/done", "/v1/boxes/:id/view-token", "/v1/boxes/:id/wake", "/v1/boxes/:id/twin/seen", "/v1/boxes/:id/twin/send", "/v1/transcription/token":
 			return true
 		}
 	}

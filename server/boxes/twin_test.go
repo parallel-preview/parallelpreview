@@ -3,7 +3,9 @@ package boxes
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -418,9 +420,9 @@ func TestTwinReadsAReportWithItsPicturesAgainstPostgres(t *testing.T) {
 	}
 }
 
-// Points the twin picked: one the person saw and did not send was thrown out, so it is remembered, not raised again on
-// this line of work, and learned from; one they reworded is their words; one sent as it was is not. Passing the version
-// throws out what was not sent too.
+// Points the twin picked go to the AI only when ticked, as a report of the twin's own that the twin does not learn from.
+// One the person left unticked was thrown out, so it is remembered, not raised again on this line of work, and learned
+// from. Passing the version throws out the points they saw too. What the person sends themselves settles nothing.
 func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 	h, b, backend, owner := twinFixture(t)
 	ctx := context.Background()
@@ -429,8 +431,8 @@ func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 		case strings.Contains(req.SystemPrompt, "You collect what shows how this person reviews"):
 			return `{"notes":[{"item":"M1","part":"catch","saw":"標題","want":"縮小一半","quote":"標題縮小一半"}]}`
 		case strings.Contains(req.SystemPrompt, "You keep the list of how one person reviews"):
-			if strings.Contains(req.Prompt, "thrown out] 沒有說明文字") {
-				return `{"lines":[{"line":"","part":"pass","text":"不在意有沒有說明","remarks":[1]}]}`
+			if remark := regexp.MustCompile(`(?m)^(\d+)\. \[[^\]]*thrown out\] 沒有說明文字$`).FindStringSubmatch(req.Prompt); remark != nil {
+				return `{"lines":[{"line":"","part":"pass","text":"不在意有沒有說明","remarks":[` + remark[1] + `]}]}`
 			}
 			return `{"lines":[]}`
 		}
@@ -449,14 +451,28 @@ func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 		}
 		return rev
 	}
+	post := func(action, body string, headers map[string]string) (int, string) {
+		t.Helper()
+		return h.call(h.rest, http.MethodPost, "/v1/boxes/"+b.ID+"/twin/"+action, owner, []byte(body), headers)
+	}
 	see := func(rev *Review) {
 		t.Helper()
-		if code, body := h.call(h.rest, http.MethodGet, "/v1/boxes/"+b.ID+"/twin", owner, nil, nil); code != http.StatusOK || !strings.Contains(body, rev.ID+"a") {
+		if code, body := post("seen", `{"reviewId":"`+rev.ID+`"}`, nil); code != http.StatusOK {
+			t.Fatalf("seen: %d %s", code, body)
+		}
+	}
+	outcomes := func(rev *Review) string {
+		t.Helper()
+		code, body := h.call(h.rest, http.MethodGet, "/v1/boxes/"+b.ID+"/twin?review="+rev.ID, owner, nil, nil)
+		var view struct{ Findings []twinFindingView }
+		if err := json.Unmarshal([]byte(body), &view); err != nil || code != http.StatusOK {
 			t.Fatalf("twin: %d %s", code, body)
 		}
-		if _, err := h.pool.Exec(`UPDATE twin_findings SET shown_at = shown_at - interval '1 minute' WHERE review_id=$1`, rev.ID); err != nil {
-			t.Fatal(err)
+		var out []string
+		for _, f := range view.Findings {
+			out = append(out, f.Outcome)
 		}
+		return strings.Join(out, ",")
 	}
 	removed := func() string {
 		t.Helper()
@@ -470,18 +486,41 @@ func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 	target := reportTarget{tenantID: b.TenantID, box: b}
 
 	rev := give("間距太大", "標題太大", "沒有說明文字")
-	see(rev)
-	h.svc.addTwinReport(ctx, target, &HumanReport{ID: "rep-0", ReviewID: rev.ID, Text: "同事講的", From: &ReportSender{Kind: "guest", Name: "同事"}})
-	report := &HumanReport{ID: "rep-1", ReviewID: rev.ID, From: mine, Notes: []json.RawMessage{
-		json.RawMessage(`{"id":"twin-` + rev.ID + `a","text":"間距太大"}`), json.RawMessage(`{"id":"twin-` + rev.ID + `b","text":"標題縮小一半"}`)}}
-	h.svc.addTwinReport(ctx, target, report)
-	h.svc.addTwinReport(ctx, target, &HumanReport{ID: "rep-2", ReviewID: rev.ID, Text: "標題縮小一半，再補一句", From: mine})
+	if got := outcomes(rev); got != ",," {
+		t.Fatalf("before anything was sent: %q", got)
+	}
+	// the person's own report holds their own words and leaves the twin's points as they are
+	h.svc.addTwinReport(ctx, target, &HumanReport{ID: "rep-1", ReviewID: rev.ID, Text: "標題縮小一半", From: mine})
+	if got := outcomes(rev); got != ",," {
+		t.Fatalf("after the person's own report: %q", got)
+	}
+	if code, body := post("send", `{"reviewId":"`+rev.ID+`","points":[]}`, nil); code != http.StatusBadRequest {
+		t.Fatalf("nothing ticked: %d %s", code, body)
+	}
+	for range 2 { // pressing again changes nothing
+		if code, body := post("send", `{"reviewId":"`+rev.ID+`","points":["`+rev.ID+`a","`+rev.ID+`b"]}`, nil); code != http.StatusOK || !strings.Contains(body, `"reportId":"twin-`+rev.ID+`"`) {
+			t.Fatalf("send: %d %s", code, body)
+		}
+	}
+	if got := outcomes(rev); got != "sent,sent,removed" {
+		t.Fatalf("after sending: %q", got)
+	}
 	if got := removed(); got != "沒有說明文字" {
 		t.Fatalf("removed = %q", got)
 	}
-	var words string
-	if err := h.pool.QueryRow(`SELECT text FROM twin_corpus WHERE tenant_id=$1 AND report_id='rep-1'`, b.TenantID).Scan(&words); err != nil || strings.TrimSpace(words) != "- 標題縮小一半" {
-		t.Fatalf("words = %q %v", words, err)
+	var text, kind string
+	var count, learned int
+	if err := h.pool.QueryRow(`SELECT text, report->'from'->>'kind', jsonb_array_length(report->'notes'::text) FROM box_messages WHERE tenant_id=$1 AND report_id=$2`, b.TenantID, "twin-"+rev.ID).Scan(&text, &kind, &count); err != nil {
+		t.Fatal(err)
+	}
+	if kind != SenderTwin || count != 2 || !strings.Contains(text, "picked by the person's review twin") || strings.Contains(text, "沒有說明文字") {
+		t.Fatalf("what the AI gets: from=%s notes=%d %s", kind, count, text)
+	}
+	if err := h.pool.QueryRow(`SELECT count(*) FROM twin_corpus WHERE tenant_id=$1 AND (text LIKE '%間距太大%' OR report_id=$2)`, b.TenantID, "twin-"+rev.ID).Scan(&learned); err != nil || learned != 0 {
+		t.Fatalf("the twin learns from its own points: %d %v", learned, err)
+	}
+	if rounds, err := h.svc.store.twinRounds(ctx, b.TenantID, b.ID); err != nil || strings.Contains(fmt.Sprint(rounds), "間距太大") {
+		t.Fatalf("the twin's points among the person's reports: %v %v", rounds, err)
 	}
 	waitFor(t, "the line about what they let go", func() bool {
 		rules := getTwinSettingsView(t, h, owner).Rules
@@ -489,8 +528,10 @@ func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 			rules[0].Sources[0].Quote == "沒有說明文字" && rules[0].Sources[0].Where == twinRemovedLabels["zh-Hant"]
 	})
 
-	// never shown, or just given out: not thrown out; shown and then passed: everything not sent is
-	h.svc.addTwinReport(ctx, target, &HumanReport{ID: "rep-3", ReviewID: give("人沒看到的").ID, Text: "標題縮小一半", From: mine})
+	// passed without the points on screen, or by someone else: not thrown out; seen and then passed by the owner: thrown out
+	if _, err := h.svc.FinishReview(ctx, b, give("人沒看到的").ID, mine); err != nil {
+		t.Fatal(err)
+	}
 	rev = give("日期寫法不一致")
 	see(rev)
 	if _, err := h.svc.FinishReview(ctx, b, rev.ID, &ReportSender{Kind: "guest", Name: "同事"}); err != nil {

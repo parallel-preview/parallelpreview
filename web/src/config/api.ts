@@ -64,8 +64,10 @@ export const endpoints = {
   boxPublish: (id: string) => `${API_ORIGIN}/v1/boxes/${encodeURIComponent(id)}/publish`,
   publishTester: (id: string, testerId: string, action: 'decision' | 'paid' | 'reports' | 'claim' | 'account') =>
     `${API_ORIGIN}/v1/boxes/${encodeURIComponent(id)}/publish/testers/${encodeURIComponent(testerId)}/${action}`,
-  // Review twin: how far it got on that version and what it picked (review names the handover; defaults to the one waiting); the account's switch and the rules it learned
+  // Review twin: how far it got on that version and what it picked (review names the handover; defaults to the one waiting), that the person has the points in front of them, sending the ticked ones to the AI; the account's switch and the rules it learned
   boxTwin: (id: string, reviewId?: string) => `${API_ORIGIN}/v1/boxes/${encodeURIComponent(id)}/twin${reviewId ? `?review=${encodeURIComponent(reviewId)}` : ''}`,
+  boxTwinSeen: (id: string) => `${API_ORIGIN}/v1/boxes/${encodeURIComponent(id)}/twin/seen`,
+  boxTwinSend: (id: string) => `${API_ORIGIN}/v1/boxes/${encodeURIComponent(id)}/twin/send`,
   twin: `${API_ORIGIN}/v1/twin`,
   twinRule: (id: string) => `${API_ORIGIN}/v1/twin/rules/${encodeURIComponent(id)}`,
   // Drafts: every version linked to this box (newest first); the latest version of each of the account's designs

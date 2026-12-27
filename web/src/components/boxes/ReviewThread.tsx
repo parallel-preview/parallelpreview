@@ -5,7 +5,6 @@ import { ReviewRoundTabs } from './ReviewRoundTabs';
 import { ReportDelivery } from './ReportDelivery';
 import { SentReportContent } from './SentReportContent';
 import { ReportDraftSection, ReportSendDialog } from './ReportDrafts';
-import { isTwinNote } from '../../lib/reviewTwin';
 import type { ReviewRound } from '../../lib/reviewRounds';
 import type { ReportComposer } from '../../lib/useReportComposer';
 import type { ReportTarget } from '../../lib/useReportReceipt';
@@ -14,7 +13,7 @@ import { guestNumbers, senderLabel } from '../../lib/reportSender';
 import type { BoxMessage } from '../../api/types';
 
 // ReviewThread — the sandbox section of the box page: the row of "AI round / human round" tabs and each round's content.
-//   AI rounds      content drawn by the caller (renderAiRound): each step the AI took.
+//   AI rounds      content drawn by the caller (renderAiRound): the review twin's points on that version, then each step the AI took.
 //   Human rounds   each report sent and its delivery status (ReportDelivery: queued, received by the AI…), with the sent content below (SentReportContent);
 //                  the writable round (turn write) starts with "Your report": typing, speaking or attaching images is enough to send, no circling needed first. State and actions live in useReportComposer.
 //                  A round where the person pressed "Reviewed, passed" (turn passed) takes no report and only says this version passed.
@@ -80,11 +79,9 @@ interface Props {
   askName?: boolean;
   // Send button label (ReportDraftSection's sendLabel)
   sendLabel?: string;
-  // The line under the report title (ReportDraftSection's status): the review twin is still using this version
-  draftStatus?: ReactNode;
 }
 
-export function ReviewThread({ target, composer, rounds, messages, renderAiRound, simpleLabels = false, initialRoundId = '', discardConfirm, secondaryAction, passedHint, sendHint, dictation, senders, askName = false, sendLabel, draftStatus }: Props) {
+export function ReviewThread({ target, composer, rounds, messages, renderAiRound, simpleLabels = false, initialRoundId = '', discardConfirm, secondaryAction, passedHint, sendHint, dictation, senders, askName = false, sendLabel }: Props) {
   const { t } = useTranslation();
   const { draft, text, busy, hasReports, sendState, sendError, draftError } = composer;
   // Guests without a name are numbered by the order of their first report: the same person keeps the same number in every round
@@ -96,22 +93,20 @@ export function ReviewThread({ target, composer, rounds, messages, renderAiRound
   const draftCount = useRef(0), previousLatest = useRef(''), historyOpened = useRef(false);
   const editRoundId = rounds.find((round) => round.turn === 'write')?.id;
   // A report item was added (back on this page after recording, or after circling): switch to the writable round and stop right at the "Hand to AI to fix" row, so the person needn't scroll and look for it.
-  // Items added by the review twin don't count: they are added in the background while the person looks at something else, so the view isn't pulled away.
   const [revealSend, setRevealSend] = useState(0);
-  const ownNotes = draft?.notes.filter((note) => !isTwinNote(note.id)).length || 0;
   useEffect(() => {
-    const count = ownNotes + (draft?.recordings.length || 0);
+    const count = (draft?.notes.length || 0) + (draft?.recordings.length || 0);
     if (count > draftCount.current && editRoundId) {
       setPanel(editRoundId);
       setRevealSend((value) => value + 1);
     }
     draftCount.current = count;
-  }, [ownNotes, draft?.recordings.length, editRoundId]);
+  }, [draft?.notes.length, draft?.recordings.length, editRoundId]);
   useEffect(() => {
     if (!revealSend || !sendRow.current) return;
     return keepInView(sendRow.current);
   }, [revealSend]);
-  const receiptCount = rounds.reduce((count, round) => count + round.receipts.length, 0);
+  const receiptCount = rounds.reduce((count, round) => count + (round.kind === 'human' ? round.receipts.length : 0), 0);
   useEffect(() => {
     if (!receiptCount || historyOpened.current) return;
     historyOpened.current = true;
@@ -154,7 +149,7 @@ export function ReviewThread({ target, composer, rounds, messages, renderAiRound
             onDeleteNote={composer.deleteNote} onEditNote={composer.editNote} onDeleteRecording={composer.deleteRecording}
             onDiscard={() => composer.discard(discardConfirm)}
             skipDraftSave={composer.skipDraftSave} onSend={() => void composer.send()} actionsRef={sendRow} onAttachImages={composer.attachImages}
-            dictation={dictation} secondaryAction={secondaryAction} sendHint={sendHint} askName={askName} sendLabel={sendLabel} status={draftStatus} />}
+            dictation={dictation} secondaryAction={secondaryAction} sendHint={sendHint} askName={askName} sendLabel={sendLabel} />}
           {active.receipts.length > 0 && <section className="flex flex-col gap-5" data-testid="report-history">
             {active.receipts.map((receipt) => {
               const report = messages.find((message) => message.report?.id === receipt.id)?.report;

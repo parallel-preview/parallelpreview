@@ -67,9 +67,30 @@ describe('review rounds', () => {
     expect(labels(first).slice(0, 4)).toEqual(['human14', 'ai14', 'human13', 'ai13']);
     expect(reviewRounds([...events].reverse(), [...reports].reverse(), null)).toEqual(first);
   });
+  it('keeps the twin\'s points out of the person\'s rounds: they stay with the version they are about', () => {
+    const on = (item: ReportReceipt, reviewId: string, twin = false): ReportReceipt => ({ ...item, reviewId, ...(twin ? { twin } : {}) });
+    // Only the twin's points went to the AI: no human round appears, and the AI's work on them is a new round
+    let rounds = reviewRounds([event(1), event(15)], [on(receipt('twin-v1', 10, 12), 'v1', true)], null, [], 'write', 'v2');
+    expect(labels(rounds)).toEqual(['human2', 'ai2', 'ai1']);
+    expect(rounds.map((round) => [round.reviewId, round.receipts.map((item) => item.id)])).toEqual([[undefined, []], ['v2', []], ['v1', ['twin-v1']]]);
+    // Sent next to the person's own report, before or after it, and while the AI is already changing things
+    for (const sent of [8, 11, 20]) {
+      rounds = reviewRounds([event(1), event(15)], [on(receipt('r1', 10, 12), 'v1'), on(receipt('twin-v1', sent, 22), 'v1', true)], null, [], 'write', 'v1');
+      expect(labels(rounds)).toEqual(['human2', 'ai2', 'human1', 'ai1']);
+      expect(rounds.map((round) => round.receipts.map((item) => item.id))).toEqual([[], [], ['r1'], ['twin-v1']]);
+      expect(rounds.map((round) => round.reviewId)).toEqual([undefined, undefined, undefined, 'v1']);
+    }
+  });
+  it('gives a version handed over without any recorded work an AI round of its own', () => {
+    const rounds = reviewRounds([event(1)], [{ ...receipt('r1', 10, 12), reviewId: 'v1' }], null, [], 'write', 'v2');
+    expect(labels(rounds)).toEqual(['human2', 'ai2', 'human1', 'ai1']);
+    expect(rounds[1].reviewId).toBe('v2');
+  });
   it('leaves reports on a draft version out of the sandbox rounds', () => {
     const msg = (id: string, reviewId: string) => ({ id: 1, at: at(10), sender: 'human', text: '', report: { id, reviewId, text: id, notes: [], recordings: [] } }) as never;
     expect(reportReceipts([msg('box-report', 'rev-1'), msg('design-report', 'dsn_abc')]).map((receipt) => receipt.id)).toEqual(['box-report']);
+    const twins = { id: 2, at: at(11), sender: 'human', text: '', report: { id: 'twin-rev-1', reviewId: 'rev-1', text: '', from: { kind: 'twin' }, notes: [{ id: 'twin-f1', text: 'x' }], recordings: [] } } as never;
+    expect(reportReceipts([twins])).toEqual([expect.objectContaining({ id: 'twin-rev-1', twin: true, noteCount: 1 })]);
     // Every message on a design is a report on one of its versions, and the receipt carries which version
     expect(reportReceipts([msg('design-report', 'dsn_abc')], 'design')).toEqual([expect.objectContaining({ id: 'design-report', reviewId: 'dsn_abc' })]);
   });

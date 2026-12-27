@@ -148,8 +148,6 @@ interface SectionProps {
   askName?: boolean;
   // Send button label: "Hand to AI to fix" on the box page; "Send" for testers who came in through a link sent out for testing (it goes to the person who sent the test)
   sendLabel?: string;
-  // The line under the title: while the review twin is still using this version, says what it picks will be added here
-  status?: ReactNode;
 }
 
 // GuestNameField — signed-out people can leave a name before sending (optional): so whoever drew it, opened the box, and the AI know who said it; otherwise it's "Guest" plus a number.
@@ -164,7 +162,7 @@ export function GuestNameField({ disabled }: { disabled: boolean }) {
   </label>;
 }
 
-export function ReportDraftSection({ draft, text, onTextChange, onTextBlur, onTextSave, busy, hasReports, sendState, sendError, draftError, onDeleteNote, onEditNote, onDeleteRecording, onDiscard, skipDraftSave, onSend, secondaryAction, sendHint, actionsRef, onAttachImages, dictation, askName = false, sendLabel, status }: SectionProps) {
+export function ReportDraftSection({ draft, text, onTextChange, onTextBlur, onTextSave, busy, hasReports, sendState, sendError, draftError, onDeleteNote, onEditNote, onDeleteRecording, onDiscard, skipDraftSave, onSend, secondaryAction, sendHint, actionsRef, onAttachImages, dictation, askName = false, sendLabel }: SectionProps) {
   const { t } = useTranslation();
   const imageInput = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -230,7 +228,6 @@ export function ReportDraftSection({ draft, text, onTextChange, onTextBlur, onTe
   // Show nothing (not 0) before any item is added: sent reports often sit right below, and a 0 looks as if they weren't counted
   const draftCount = (draft?.notes.length || 0) + (draft?.recordings.length || 0);
   return <section className="flex flex-col gap-3" data-testid="review-drafts"><h2 className="font-semibold">{draftCount ? t('reviewYourReports', { count: draftCount }) : t('reviewYourReportsEmpty')}</h2>
-    {status}
     {draft?.notes.map((note) => <div key={note.id} className="flex flex-col gap-3 rounded-xl bg-muted p-3">
       <div className="flex items-start gap-3">{note.image && <button type="button" className="shrink-0 rounded-lg focus-visible:outline-2 focus-visible:outline-primary" aria-label={t('composerViewImage')} onClick={() => { pushLayer(); setViewing(note.image!); }} data-testid="report-note-image"><BlobPreview blob={note.image} /></button>}<div className="min-w-0 flex-1"><NoteText text={note.text} placeholder={t(isAttachment(note.source) ? 'reportExplainAttachment' : 'reportExplain')} disabled={busy} onChange={(value) => changeNote(note.id, value)} onDone={() => saveNote(note.id)} /><p className="mt-2 text-xs text-muted-foreground">{note.source.label}{note.source.seconds != null && ` · ${note.source.seconds.toFixed(1)}s`}</p>{note.audio && <AudioPreview blob={note.audio} />}</div></div>
       <div className="flex flex-wrap items-center justify-end gap-2">

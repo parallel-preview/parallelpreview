@@ -18,10 +18,12 @@ import (
 // Who sent a report: anyone with the link can give feedback (handover link, design page); signing in only adds a name. Each report records it in report.from.
 // account is a signed-in account: the backend verified it, and tenantId and the account's display name are recorded.
 // guest is someone without sign-in using the link: this device's fixed guest id and an optional self-entered name, both self-reported and used only to tell people apart.
+// twin is the box owner's review twin: the points it picked on a version that the person ticked (twin.go). Only the backend records it.
 // Reports are always filed under the link's account (the one that opened the box or drew the design) and return to the original AI conversation; the app labels each report with a name, and so does the line for the AI.
 const (
 	SenderAccount = "account"
 	SenderGuest   = "guest"
+	SenderTwin    = "twin"
 )
 
 type ReportSender struct {
@@ -95,6 +97,9 @@ func senderNote(from *ReportSender, ownerTenantID string) string {
 	switch {
 	case from == nil:
 		return ""
+	case from.Kind == SenderTwin:
+		return " These points were picked by the person's review twin, an AI that uses each version the way they do, and the person ticked them to be changed. " +
+			"What the person says themselves comes in a report of its own."
 	case from.Kind == SenderAccount && from.Name != "":
 		return fmt.Sprintf(" Sent by %q, a different %s account that opened the link.", from.Name, brand.Name)
 	case from.Kind == SenderAccount:

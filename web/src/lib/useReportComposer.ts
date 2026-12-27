@@ -10,6 +10,7 @@ import { reportSendFailure } from './reportSendError';
 import type { ReportTarget } from './useReportReceipt';
 import type { ReportSendState } from '../components/boxes/ReportDrafts';
 import { reviewSettled } from './reviewSettled';
+import { takeTwinOutOfDraft } from './reviewTwin';
 
 // useReportComposer: state and actions for the "your report" section. The box tab (sent to the box) and the draft tab (sent to the design) share this one:
 // typed text saved to this device's draft after half a second idle, editing circle notes, attaching images, delete, discard, send (sending, draft kept for retry
@@ -24,6 +25,7 @@ export function useReportComposer({ token, target, draftKey, reviewId, guest = f
   const draft = useReportDraft(draftKey);
   const [text, setText] = useState('');
   useEffect(() => { setText(draft?.text || ''); }, [draft?.id]);
+  useEffect(() => { takeTwinOutOfDraft(draftKey).catch((err) => reportError(`[twin-draft] ${err instanceof Error ? `${err.name} ${err.message}` : err}`)); }, [draftKey]);
   const [busy, setBusy] = useState(false);
   const [sendState, setSendState] = useState<ReportSendState>('idle');
   const [sendError, setSendError] = useState(''), [draftError, setDraftError] = useState('');

@@ -4,7 +4,7 @@ import { TabsList, TabsTrigger } from '../../shell';
 import { LoadingSpinner } from '../common/LoadingSpinner';
 import type { ReviewRound } from '../../lib/reviewRounds';
 
-type RoundTab = Pick<ReviewRound, 'id' | 'kind' | 'number' | 'working'>;
+type RoundTab = Pick<ReviewRound, 'id' | 'kind' | 'number' | 'working' | 'badge'>;
 
 // The horizontally scrolling wrapper around TabsList: overflow measurement and arrow scrolling both act on it.
 const listScroller = (bar: HTMLElement | null) => bar?.querySelector<HTMLElement>('[data-slot="tabs-list-scroller"]') ?? null;
@@ -50,6 +50,7 @@ export function ReviewRoundTabs({ rounds, activeId, simpleLabels, barRef }: {
     <TabsList aria-label={t('reviewSections')} className="px-4 sm:px-6">
       {rounds.map((round) => <TabsTrigger key={round.id} value={round.id}>
         {simpleLabels && round.number === 1 ? t(round.kind === 'ai' ? 'reviewSteps' : 'reviewHuman') : `${t(round.kind === 'ai' ? 'reviewRoundAI' : 'reviewRoundHuman')}${round.number === 1 ? '' : round.number}`}
+        {!!round.badge && <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-foreground px-1.5 text-xs font-semibold tabular-nums text-background" aria-label={t('twinPicked', { count: round.badge })} data-testid="round-badge">{round.badge}</span>}
         {round.working && <LoadingSpinner role="status" aria-label={t('reviewAIWorking')} className="size-3.5" data-testid="round-loader" />}
       </TabsTrigger>)}
     </TabsList>

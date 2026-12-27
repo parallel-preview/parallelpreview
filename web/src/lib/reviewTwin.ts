@@ -1,74 +1,106 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { updateReportDraft } from '../shell';
-import { api } from '../api/client';
+import { useTranslation } from '../i18n/react';
+import { ApiError, api } from '../api/client';
 import type { ReviewTwin, TwinFinding } from '../api/types';
+import { reportError } from './clientLog';
+import { reportSendFailure } from './reportSendError';
+import { retainReportReceiptAccess } from './useReportReceipt';
+import type { ReportReceipt } from './reports';
 
-// reviewTwin.ts: points picked by the review twin go into "Your report". On every handover it uses the version at the
-// same time as you; while it is still at it this asks every 5 seconds, adding the points it picked one by one to this
-// device's report draft (the same draft as your own circles), with the source "Review twin · step N". Points you
-// delete are not added back: which ones were added is remembered on this device (localStorage, per draft).
+// reviewTwin.ts: the points the review twin picked on a version. On every handover it uses the version at the same time
+// as the person. Its points sit in that version's AI round (TwinPicks); the person ticks the ones to change, and those go
+// to the AI as a report of the twin's own. The person's report holds only what the person wrote, circled and recorded.
 
 const POLL_MS = 5_000;
-const IMPORTED_MAX = 200;
 
-export function twinNoteId(finding: TwinFinding): string { return `twin-${finding.id}`; }
-export function isTwinNote(id: string): boolean { return id.startsWith('twin-'); }
-
-const importedKey = (draftKey: string) => `psbx-twin-imported:${draftKey}`;
-
-function imported(draftKey: string): string[] {
-  try {
-    const list = JSON.parse(localStorage.getItem(importedKey(draftKey)) || '[]');
-    return Array.isArray(list) ? list.filter((id) => typeof id === 'string') : [];
-  } catch { return []; }
+export interface TwinPoints {
+  status: ReviewTwin['status'];
+  findings: TwinFinding[];
+  // Still to be decided: the person can tick and send. False once a version's points were sent, or the version takes no feedback
+  open: boolean;
+  ticked: string[];
+  toggle: (id: string) => void;
+  send: () => Promise<void>;
+  sending: boolean;
+  error: string;
+  // The report the ticked points went in, until the messages bring it back
+  receipt: ReportReceipt | null;
+  // The points are in front of the person
+  see: () => void;
 }
 
-function markImported(draftKey: string, ids: string[]): void {
-  try { localStorage.setItem(importedKey(draftKey), JSON.stringify([...new Set([...imported(draftKey), ...ids])].slice(-IMPORTED_MAX))); }
-  catch { /* cannot remember: after a refresh they may be added once more, and the person deletes them again */ }
-}
+interface Answer { reviewId: string; status: ReviewTwin['status']; findings: TwinFinding[] }
 
-// importTwinFindings adds the points not yet added to the draft (fetching the images too, saved on this device like
-// "Add to report").
-export async function importTwinFindings(draftKey: string, reviewId: string, findings: TwinFinding[], label: (step: number) => string): Promise<number> {
-  const done = new Set(imported(draftKey));
-  const fresh = findings.filter((finding) => !done.has(finding.id));
-  if (!fresh.length) return 0;
-  const notes = await Promise.all(fresh.map(async (finding) => {
-    const image = finding.imageUrl ? await fetch(finding.imageUrl).then((res) => res.ok ? res.blob() : undefined).catch(() => undefined) : undefined;
-    return { id: twinNoteId(finding), text: finding.text, source: { kind: 'attachment' as const, label: label(finding.step) }, ...(image ? { image } : {}) };
-  }));
-  await updateReportDraft(draftKey, (current) => ({
-    ...current, reviewId: current.reviewId || reviewId,
-    notes: [...current.notes, ...notes.filter((note) => !current.notes.some((item) => item.id === note.id))],
-  }));
-  markImported(draftKey, fresh.map((finding) => finding.id));
-  return fresh.length;
-}
-
-// useReviewTwin: this version's review twin. While it is still using the version, ask every 5 seconds; when done, add
-// the points it picked to the draft. With enabled false (testers from a shared link, no handover) it does not ask.
-export function useReviewTwin({ token, boxId, reviewId, draftKey, enabled, label }: {
-  token: string; boxId: string; reviewId?: string; draftKey: string; enabled: boolean; label: (step: number) => string;
-}): ReviewTwin['status'] {
-  const [status, setStatus] = useState<ReviewTwin['status']>('none');
+// useReviewTwin: one version's twin. While it is still using the version, ask every 5 seconds. With enabled false
+// (testers from a link sent out for testing, no handover) it does not ask. sendable is whether that version takes feedback.
+export function useReviewTwin({ token, boxId, reviewId = '', enabled, sendable = false, guest = false, onSent }: {
+  token: string; boxId: string; reviewId?: string; enabled: boolean; sendable?: boolean; guest?: boolean; onSent?: () => void;
+}): TwinPoints {
+  const { t } = useTranslation();
+  const [answer, setAnswer] = useState<Answer | null>(null);
+  const [ticks, setTicks] = useState<{ reviewId: string; ids: string[] }>({ reviewId: '', ids: [] });
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [receipt, setReceipt] = useState<ReportReceipt | null>(null);
+  const [asked, ask] = useState(0);
+  const seen = useRef('');
   useEffect(() => {
-    if (!enabled || !reviewId) { setStatus('none'); return; }
+    if (!enabled || !reviewId) return;
     let cancelled = false;
     let timer = 0;
     const check = async () => {
+      let wait = POLL_MS;
       try {
         const twin = await api.reviewTwin(token, boxId, reviewId);
         if (cancelled) return;
-        setStatus(twin.status);
-        if (twin.findings.length) await importTwinFindings(draftKey, reviewId, twin.findings, label);
-        if (twin.status === 'testing' && !cancelled) timer = window.setTimeout(() => void check(), POLL_MS);
-      } catch {
-        if (!cancelled) timer = window.setTimeout(() => void check(), POLL_MS * 2);
-      }
+        setAnswer({ reviewId, status: twin.status, findings: twin.findings });
+        if (twin.status !== 'testing') return;
+      } catch { wait = POLL_MS * 2; }
+      if (!cancelled) timer = window.setTimeout(() => void check(), wait);
     };
     void check();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [token, boxId, reviewId, draftKey, enabled]); // eslint-disable-line react-hooks/exhaustive-deps
-  return status;
+  }, [token, boxId, reviewId, enabled, asked]);
+
+  // Another version's answer never stands in for this one
+  const current = enabled && answer?.reviewId === reviewId ? answer : null;
+  const findings = current?.findings || [];
+  const sent = receipt?.reviewId === reviewId ? receipt : null;
+  const open = sendable && findings.length > 0 && !sent && !findings.some((finding) => finding.outcome);
+  const ticked = ticks.reviewId === reviewId ? ticks.ids : [];
+  const toggle = (id: string) => setTicks({ reviewId, ids: ticked.includes(id) ? ticked.filter((item) => item !== id) : [...ticked, id] });
+  const see = useCallback(() => {
+    if (seen.current === reviewId) return;
+    seen.current = reviewId;
+    api.seeTwin(token, boxId, reviewId).catch(() => { seen.current = ''; });
+  }, [token, boxId, reviewId]);
+  const send = async () => {
+    if (sending || !open || !ticked.length) return;
+    setSending(true); setError('');
+    try {
+      const result = await api.sendTwin(token, boxId, reviewId, ticked);
+      retainReportReceiptAccess({ kind: 'box', id: boxId }, result.reportId, result.receiptToken);
+      setAnswer({ reviewId, status: 'ready', findings: findings.map((finding) => ({ ...finding, outcome: ticked.includes(finding.id) ? 'sent' : 'removed' })) });
+      setReceipt({ id: result.reportId, boxId, reviewId, receiptToken: result.receiptToken, at: new Date().toISOString(), deliveredAt: null, text: '', noteCount: ticked.length, recordingCount: 0, twin: true });
+      onSent?.();
+    } catch (err) {
+      const failure = reportSendFailure(err, guest);
+      setError(t(failure.key, failure.values));
+      reportError(`[twin-send] ${failure.key} ${err instanceof Error ? err.name : 'unknown'}${err instanceof ApiError ? ` status=${err.status} code=${err.code}` : ''}`);
+      // Someone else may have sent them meanwhile
+      ask((value) => value + 1);
+    } finally { setSending(false); }
+  };
+  return { status: current?.status || 'none', findings, open, ticked, toggle, send, sending, error, receipt: sent, see };
+}
+
+// Reports being written on this device in the earlier format hold the twin's points among the person's own (ids starting
+// "twin-"), and this key marks which drafts do. takeTwinOutOfDraft takes them out of such a draft, once: the points are in the AI round.
+const mixedKey = (draftKey: string) => `psbx-twin-imported:${draftKey}`;
+
+export async function takeTwinOutOfDraft(draftKey: string): Promise<void> {
+  try { if (localStorage.getItem(mixedKey(draftKey)) === null) return; } catch { return; }
+  await updateReportDraft(draftKey, (draft) => ({ ...draft, notes: draft.notes.filter((note) => !note.id.startsWith('twin-')) }));
+  localStorage.removeItem(mixedKey(draftKey));
 }

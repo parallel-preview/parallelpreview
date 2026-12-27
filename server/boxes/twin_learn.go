@@ -160,8 +160,7 @@ func (s *Store) ownsRow(ctx context.Context, table, tenantID, id string) bool {
 }
 
 // addTwinReport stores a report the box's owner sent as material, with what the AI said when it handed that version
-// over, and settles which points the review twin picked on that version the owner kept and which they threw out.
-// Reports from testers and from guests who gave a name are not the owner's words.
+// over. Reports from testers and from guests who gave a name are not the owner's words.
 func (s *Service) addTwinReport(ctx context.Context, t reportTarget, report *HumanReport) {
 	if t.publishID != "" || !ownWords(t.tenantID, report.From) {
 		return
@@ -176,17 +175,6 @@ func (s *Service) addTwinReport(ctx context.Context, t reportTarget, report *Hum
 	if t.box != nil {
 		it.BoxID = t.box.ID
 		handed = `SELECT what FROM reviews WHERE tenant_id=$1 AND id=$2`
-		var sent []string
-		for _, raw := range report.Notes {
-			var note struct {
-				ID string `json:"id"`
-			}
-			_ = json.Unmarshal(raw, &note)
-			if id, ok := strings.CutPrefix(note.ID, twinNotePrefix); ok {
-				sent = append(sent, id)
-			}
-		}
-		s.settleTwinPoints(ctx, t.tenantID, t.box.ID, report.ReviewID, sent)
 	}
 	if err := s.store.db.QueryRowContext(ctx, handed, t.tenantID, report.ReviewID).Scan(&it.RepliedTo); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		log.Printf("[twin] which version report %s is on: %v", report.ID, err)
@@ -196,14 +184,10 @@ func (s *Service) addTwinReport(ctx context.Context, t reportTarget, report *Hum
 	}
 }
 
-const (
-	// twinNotePrefix starts the id of a point the review twin picked, in the owner's report (web: reviewTwin.ts); the
-	// rest is twin_findings.id.
-	twinNotePrefix = "twin-"
-	// twinSeenAfter is how long after a point was given out it counts as seen. One given out just before the owner
-	// pressed send may not have been drawn in their report yet.
-	twinSeenAfter = 30 * time.Second
-)
+// twinNotePrefix starts the id of a point the review twin picked, in a report; the rest is twin_findings.id. A report
+// sent from a page loaded before the twin's points had a report of their own holds them beside the owner's words, and
+// so do the conversations kept on the owner's computer (adapter/twin-capture.mjs).
+const twinNotePrefix = "twin-"
 
 // twinPoints are the points the review twin picked on this version, as it wrote them (id → text).
 func (s *Store) twinPoints(ctx context.Context, reviewID string) (map[string]string, error) {
@@ -223,11 +207,13 @@ func (s *Store) twinPoints(ctx context.Context, reviewID string) (map[string]str
 	return out, rows.Err()
 }
 
-// settleTwinPoints runs when the owner sends their report on a version or passes it: of the points the review twin
-// picked that they saw, the ones sent along are kept, the others were thrown out. Those become one piece of material, a
-// remark each. A point is settled once.
-func (s *Service) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID string, sent []string) {
-	removed, err := s.store.settleTwinPoints(ctx, tenantID, boxID, reviewID, sent)
+// settleTwinPoints runs when the points ticked on a version are sent, or the version is passed: of the points the review
+// twin picked, the ones sent are kept, and the ones the owner did not send were thrown out. Ticking is done with all of
+// them on screen; passing a version throws out only the points they saw. What was thrown out becomes one piece of
+// material, a remark each. A point is settled once. When someone else ticked (own is false), nothing was thrown out by
+// the owner.
+func (s *Service) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID string, sent []string, own bool) {
+	removed, err := s.store.settleTwinPoints(ctx, tenantID, boxID, reviewID, sent, own)
 	if err != nil {
 		log.Printf("[twin] review=%s the points thrown out: %v", reviewID, err)
 		return
@@ -237,7 +223,7 @@ func (s *Service) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewI
 	}
 }
 
-func (s *Store) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID string, sent []string) (int, error) {
+func (s *Store) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID string, sent []string, own bool) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -246,9 +232,9 @@ func (s *Store) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID 
 	rows, err := tx.QueryContext(ctx, `WITH settled AS (
 			UPDATE twin_findings f SET outcome = CASE WHEN f.id = ANY($3) THEN 'sent' ELSE 'removed' END
 			FROM twin_runs r WHERE r.review_id = f.review_id AND r.tenant_id=$1 AND f.review_id=$2 AND f.outcome = ''
-				AND (f.id = ANY($3) OR f.shown_at < now() - $4 * interval '1 second')
+				AND (f.id = ANY($3) OR ($4 AND (cardinality($3::text[]) > 0 OR f.shown_at IS NOT NULL)))
 			RETURNING f.position, f.text, f.outcome)
-		SELECT text FROM settled WHERE outcome='removed' ORDER BY position`, tenantID, reviewID, pq.Array(sent), twinSeenAfter.Seconds())
+		SELECT text FROM settled WHERE outcome='removed' ORDER BY position`, tenantID, reviewID, pq.Array(sent), own)
 	if err != nil {
 		return 0, err
 	}
