@@ -7,7 +7,8 @@ We built another you out of the things you yell at your AI. Now it picks apart e
 You have five AIs working. There's one of you. So we made another.
 
 - **Your clone.** As picky as you. It learns what you push back on from what you typed to your AI and from your past
-  reports, opens every version, uses it, and puts what you would have marked in your report. You decide what gets sent.
+  reports, opens every version, uses it, and marks what you would have marked. Tick the ones to fix. Only those go to
+  your AI.
 - **You.** Stop writing bug reports. Circle it. Say it.
 - **Strangers.** Not brutal enough? Send in strangers: real people with one link, or AI testers. They use it, circle and
   talk too.

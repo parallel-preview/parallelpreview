@@ -1,6 +1,6 @@
 {
   "name": "@parallelpreview/web",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "ParallelPreview's screens: boxes, using a version, circling and talking, designs. Runs standalone or inside another app's shell.",
   "license": "AGPL-3.0-only",
   "type": "module",
