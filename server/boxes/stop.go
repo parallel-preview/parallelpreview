@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/parallel-preview/parallelpreview/server/placement"
 )
 
 // stop.go: when someone stops a box (sandbox_stop, the app's stop, DELETE /v1/boxes/:id), it is archived the same way idle rules reclaim one:
@@ -85,9 +87,12 @@ func (s *Service) StopAndArchive(ctx context.Context, b *Box, reason, client str
 		return out, s.Stop(ctx, b, reason)
 	}
 	if running {
-		if err := s.freezeToStop(ctx, b, reason); err != nil {
+		if err := s.freezeToStop(ctx, b, reason, false); err != nil {
 			log.Printf("[boxes] box %s: stop could not freeze it: %v", b.ID, err)
 			return out, err
+		}
+		if at, ok := lostCopyAt(b); ok {
+			out.CheckNote = "The box's machine was lost before this stop. What is archived is the last copy saved to S3, from " + at.Format(time.RFC3339) + "; what changed in the box after that is gone."
 		}
 	}
 	if err := s.store.RequestStop(ctx, b.ID, reason); err != nil {
@@ -138,7 +143,8 @@ const freezeAttempts = 3
 
 // freezeToStop freezes a running box that is being stopped: ends the takeover, releases phones (archived boxes keep no phones), and freezes as an idle freeze would
 // (poster, persistent folders saved, billed up to the freeze). If it cannot freeze, it returns an error with the box still running: nothing deleted, stop again to retry.
-func (s *Service) freezeToStop(ctx context.Context, b *Box, reason string) error {
+// diskOnly is for a box whose memory is not worth keeping (archiveUnanswering).
+func (s *Service) freezeToStop(ctx context.Context, b *Box, reason string, diskOnly bool) error {
 	if b.Status == StatusTakeover {
 		if _, err := s.store.CancelOpenTakeoversByBox(ctx, b.ID); err != nil {
 			log.Printf("[boxes] cancel takeovers of %s before stopping it: %v", b.ID, err)
@@ -152,8 +158,20 @@ func (s *Service) freezeToStop(ctx context.Context, b *Box, reason string) error
 	}
 	s.ReleaseDevicesForBox(ctx, b.ID)
 	for range freezeAttempts {
-		err := s.freeze(ctx, b, time.Time{}, reason)
+		err := s.freeze(ctx, b, time.Time{}, reason, diskOnly)
 		if err == nil {
+			return nil
+		}
+		if errors.Is(err, placement.ErrNotFound) {
+			// The host no longer has it, and the heartbeat reconcile has not got to it yet
+			back, err := s.lostOnHost(ctx, b, vmGoneReason)
+			if err != nil {
+				return err
+			}
+			*b = *back
+			if b.Status != StatusFrozen {
+				return interruptedErr(b)
+			}
 			return nil
 		}
 		if !errors.Is(err, errFreezeSkipped) {

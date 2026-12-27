@@ -62,6 +62,7 @@ func (h *Host) HasFeature(f string) bool {
 const (
 	HostFeatureParkFrozen   = "parkFrozen"   // frozen boxes take no slot; a thaw finds a free slot (slot number and ports may change)
 	HostFeatureExportFrozen = "exportFrozen" // parked boxes can be exported to S3 and thawed by importing from S3
+	HostFeatureParkDead     = "parkDead"     // when the VM in a slot dies, hostd keeps its data disk and parks it (diskOnly) instead of removing it
 	HostFeatureSnapshotV2   = "snapshotV2"   // import understands the chunked version-2 export, and export with format=2 saves version 2
 )
 
@@ -285,10 +286,22 @@ func (s *Store) RecordBurstCounters(ctx context.Context, hostID string, counters
 	return err
 }
 
-// ListLiveOnHost returns the boxes still alive on this host (marked interrupted when the host disappears, except exported frozen boxes; see PinnedOnHost). Warm boxes are included.
+// ListLiveOnHost returns the boxes still alive on this host (when the host disappears they go back to their exports on S3, or are interrupted without one; see lostOnHost). Warm boxes are included.
 func (s *Store) ListLiveOnHost(ctx context.Context, hostID string) ([]*Box, error) {
 	return scanBoxes(s.db.QueryContext(ctx, `SELECT `+boxCols+` FROM boxes WHERE placement_kind = 'microvm' AND placement_ref LIKE $1 || '/%'
 		AND status IN ('spare', 'claimed', 'ready', 'takeover', 'frozen', 'stopping') ORDER BY created_at`, hostID))
+}
+
+// SetLostExport points a frozen box at an earlier export on S3 because the copy on its host is gone (lost_box.go). Only boxes still frozen are recorded.
+func (s *Store) SetLostExport(ctx context.Context, id, uri, reason string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE boxes SET parked_uri = $2, status_reason = $3 WHERE id = $1 AND status = 'frozen'`, id, uri, reason)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SafeElsewhere: a frozen box that has been exported to S3 survives losing its host (the next thaw imports it from S3 onto another host).

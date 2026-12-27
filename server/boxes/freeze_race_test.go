@@ -59,7 +59,7 @@ func TestCallDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 		t.Fatal("the call reached boxd while the box was being frozen")
 	}
 	// Frozen.
-	if err := h.svc.microvm.Freeze(ctx, b); err != nil {
+	if err := h.svc.microvm.Freeze(ctx, b, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.store.Freeze(ctx, b.ID, "idle", nil); err != nil {
@@ -241,7 +241,7 @@ func TestPersonOpeningDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 	// Frozen.
-	if err := h.svc.microvm.Freeze(ctx, b); err != nil {
+	if err := h.svc.microvm.Freeze(ctx, b, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.store.Freeze(ctx, b.ID, "idle", nil); err != nil {

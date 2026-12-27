@@ -338,19 +338,20 @@ func (m *MicroVM) Terminate(ctx context.Context, b *Box) error {
 	return m.client.Terminate(ctx, m.Target(h), b.ID)
 }
 
-func (m *MicroVM) Freeze(ctx context.Context, b *Box) error {
+// Freeze parks the box on its host; diskOnly keeps only its data disk (HostdClient.Freeze).
+func (m *MicroVM) Freeze(ctx context.Context, b *Box, diskOnly bool) error {
 	t, err := m.HostOf(ctx, b)
 	if err != nil {
 		return err
 	}
-	return m.client.Freeze(ctx, t, b.ID)
+	return m.client.Freeze(ctx, t, b.ID, diskOnly)
 }
 
 // exportPollEvery: exports run in the background on hostd while a cross-host thaw waits; poll this often for completion.
 var exportPollEvery = 2 * time.Second
 
 // ErrFrozenCopyLost: the frozen box is no longer on its host (host retired, or hostd does not know it) and was never exported to
-// S3, so it cannot be recovered. Service.Thaw marks the box interrupted instead of leaving it frozen forever.
+// S3, so it cannot be recovered. Service.Thaw then looks for the export of an earlier freeze, and only without one marks the box interrupted (lostOnHost).
 var ErrFrozenCopyLost = errors.New("frozen copy lost")
 
 // ErrNoHostForSnapshot: frozen snapshots are tied to the CPU; no host of the family it was saved on has room, and the host pool
@@ -641,12 +642,16 @@ func (m *MicroVM) Interrupt(ctx context.Context, b *Box, deadline time.Time) err
 	return m.client.Interrupt(ctx, t, b.ID, deadline)
 }
 
+// Describe asks the host about the box: ErrNotFound when it does not have it, and when the host is gone (the machine no longer exists, and the box with it).
 func (m *MicroVM) Describe(ctx context.Context, b *Box) (placement.BoxStatus, error) {
-	t, err := m.HostOf(ctx, b)
+	h, err := m.hostOf(ctx, b)
 	if err != nil {
 		return placement.BoxStatus{}, err
 	}
-	return m.client.Get(ctx, t, b.ID)
+	if h.State == HostGone {
+		return placement.BoxStatus{}, fmt.Errorf("%w: host %s is gone", placement.ErrNotFound, h.HostID)
+	}
+	return m.client.Get(ctx, m.Target(h), b.ID)
 }
 
 // hostFamily is an instance type's family (same CPU): "microvm/r8id.4xlarge" and "r8id.2xlarge" are both r8id. The microvm/

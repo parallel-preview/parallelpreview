@@ -41,7 +41,8 @@ func TestStopFinishesWhenTheCallerGivesUpAgainstPostgres(t *testing.T) {
 }
 
 // A box with no heartbeat whose boxd does not answer: not marked interrupted if it is freezing (hold taken) or finished freezing after this round read the list
-// (while freezing the VM is paused to save the snapshot, so boxd cannot answer); only marked if it still does not answer after the hold is released.
+// (while freezing the VM is paused to save the snapshot, so boxd cannot answer). If it still does not answer after the hold is released it is frozen; no host here can take
+// a cold snapshot, so its memory is kept and a wake resumes it.
 func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 	h := newHarness(t)
 	setupParkHosts(t, h, "h1")
@@ -94,8 +95,12 @@ func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.checkMicroVM(ctx, []*Box{stale(freezing)}, time.Now())
-	if got, _ := h.store.Get(ctx, freezing.ID); got.Status != StatusInterrupted || got.StatusReason != "boxd unreachable for "+heartbeatDeadline.String() {
-		t.Fatalf("no freeze and still unreachable: interrupted, got %s %q", got.Status, got.StatusReason)
+	got, _ := h.store.Get(ctx, freezing.ID)
+	if got.Status != StatusFrozen || got.StatusReason != "boxd unreachable for "+heartbeatDeadline.String() || stopRequested(got) {
+		t.Fatalf("no freeze and still unreachable: frozen where it is, got %s %q", got.Status, got.StatusReason)
+	}
+	if err := h.svc.Wake(ctx, got); err != nil {
+		t.Fatalf("it wakes like any frozen box: %v", err)
 	}
 }
 

@@ -68,6 +68,18 @@ func (f *frozenExports) ListFolders(_ context.Context, prefix string) ([]string,
 	return folders, nil
 }
 
+// LatestUnder: every export on the fake hosts' S3 is complete (it has a meta.json).
+func (f *frozenExports) LatestUnder(_ context.Context, prefix string) (ObjectInfo, bool, error) {
+	folder, ok := strings.CutSuffix(prefix, "meta.json")
+	if !ok || f.hostd == nil {
+		return ObjectInfo{}, false, nil
+	}
+	f.hostd.mu.Lock()
+	defer f.hostd.mu.Unlock()
+	_, ok = f.hostd.s3["s3://"+f.Bucket()+"/"+folder]
+	return ObjectInfo{Key: prefix, Size: 1}, ok, nil
+}
+
 func (f *frozenExports) deletedPrefixes() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -918,7 +918,7 @@ func (s *Service) terminatePlacement(ctx context.Context, b *Box) error {
 // Freeze freezes a microVM box: hostd saves a snapshot and kills Firecracker, status frozen; not while someone is taking over or recording.
 // It freezes regardless of idle time; idle freezing goes through freezeIdle, and freezing for lack of credits through SuspendChargedBoxes.
 func (s *Service) Freeze(ctx context.Context, b *Box) error {
-	return s.freeze(ctx, b, time.Time{}, freezeIdleReason)
+	return s.freeze(ctx, b, time.Time{}, freezeIdleReason, false)
 }
 
 // freezeIdleReason is the reason recorded on the box (status_reason) for an ordinary freeze.
@@ -945,10 +945,11 @@ const freezingTTL = 5 * time.Minute
 // freezeIdle is the reaper's idle freeze: only freeze when no call arrived after idleBefore (Store.BeginFreeze checks it on the same row),
 // otherwise a call arriving after the reaper read the list but before the freeze finished would be sent to a box mid-snapshot and get 409 "frozen while this call was running".
 func (s *Service) freezeIdle(ctx context.Context, b *Box, idleBefore time.Time) error {
-	return s.freeze(ctx, b, idleBefore, freezeIdleReason)
+	return s.freeze(ctx, b, idleBefore, freezeIdleReason, false)
 }
 
-func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reason string) error {
+// freeze: diskOnly keeps only the data disk on the host, not the memory (HostdClient.Freeze); for boxes that will boot from that disk again.
+func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reason string, diskOnly bool) error {
 	if b.PlacementKind != PlacementMicroVM || s.microvm == nil {
 		return userErr(409, "box %s is not a microVM box", b.ID)
 	}
@@ -993,8 +994,7 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	}
 	// Save persistent folders before freezing: if the frozen box is later reclaimed by idle rules or its host is lost, this copy is what remains. Unchanged ones are not uploaded and no process is stopped;
 	// changed ones first have the processes holding their files exit before saving (browser databases and LevelDB corrupt if copied file by file while open); they restart themselves after waking if needed.
-	// Save what the database has attached (including later REST attaches), not the caller's b.Persist. A box that does not answer is frozen without saving: waiting would use up the freeze time,
-	// and then it could only be marked interrupted, losing the machine with /work
+	// Save what the database has attached (including later REST attaches), not the caller's b.Persist. A box that does not answer is frozen without saving: waiting would use up the freeze time.
 	if s.canSavePersist(ctx, b) {
 		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
 	}
@@ -1007,7 +1007,7 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	if cur.Status != StatusReady {
 		return errFreezeSkipped
 	}
-	if err := s.microvm.Freeze(ctx, b); err != nil {
+	if err := s.microvm.Freeze(ctx, b, diskOnly); err != nil {
 		return err
 	}
 	// No heartbeats once frozen, so what is written here stays until it wakes
@@ -1138,24 +1138,31 @@ func (s *Service) Thaw(ctx context.Context, b *Box) (*Box, error) {
 	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thawClaimTTL-time.Minute)
 	defer cancel()
 	row, err := s.microvm.Thaw(tctx, cur)
+	if errors.Is(err, ErrFrozenCopyLost) {
+		// The host no longer has this box and this frozen copy was never exported: bring it back from an earlier export on S3 if there is one; without one it is marked
+		// interrupted, so every later operation returns the same error (with restart parameters) instead of staying frozen and having the agent keep hitting "hostd: box not found".
+		back, lerr := s.lostOnHost(tctx, cur, err.Error())
+		if lerr != nil {
+			return nil, fmt.Errorf("thaw %s: %w", b.ID, lerr)
+		}
+		if back.Status != StatusFrozen {
+			return nil, interruptedErr(back)
+		}
+		cur = back
+		row, err = s.microvm.Thaw(tctx, cur)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNoHostForSnapshot) {
 			// Frozen on an instance type the host pool no longer starts, and those hosts have no room: cold start from the data disk on another host (cold.go)
-			return s.thawFromDisk(tctx, cur, err)
+			fresh, err := s.thawFromDisk(tctx, cur, err)
+			if at, ok := lostCopyAt(cur); ok && err == nil {
+				return nil, lostCopyNotice(b.ID, at)
+			}
+			return fresh, err
 		}
 		if errors.Is(err, placement.ErrNoCapacity) {
 			// The original host is full and no other host fits
 			return nil, s.wakeNoRoom(tctx, cur, requiredHostFeatures(cur.Egress), "frozen", "resume")
-		}
-		if errors.Is(err, ErrFrozenCopyLost) {
-			// The host no longer has this box and it was never exported to S3: calling again changes nothing. Mark it interrupted so every later operation returns the same error
-			// (with restart parameters), instead of staying frozen and having the agent keep hitting "hostd: box not found".
-			reason := err.Error()
-			if merr := s.MarkInterrupted(context.WithoutCancel(ctx), cur, reason); merr != nil {
-				log.Printf("[boxes] mark %s interrupted after its frozen copy was lost: %v", b.ID, merr)
-			}
-			cur.Status, cur.StatusReason = StatusInterrupted, reason
-			return nil, interruptedErr(cur)
 		}
 		var broken *thawBrokenError
 		if errors.As(err, &broken) {
@@ -1188,7 +1195,12 @@ func (s *Service) Thaw(ctx context.Context, b *Box) (*Box, error) {
 	claims := s.claimFrozenDevices(tctx, cur)
 	// The box already runs on the host: record it ready too, rather than leave it frozen because the caller disconnected first (an edge wake waits only 10 seconds),
 	// or it would only be fixed on the next wake
-	fresh, err := s.store.Transition(tctx, b.ID, EvThaw, "")
+	copyAt, fromCopy := lostCopyAt(cur)
+	thawed := ""
+	if fromCopy {
+		thawed = "resumed from the copy saved to S3 at " + copyAt.Format(time.RFC3339)
+	}
+	fresh, err := s.store.Transition(tctx, b.ID, EvThaw, thawed)
 	if err != nil {
 		// The box did not turn ready: reserved phones could not attach when resumed, so reclaim them, or they keep holding slots and billing
 		for _, c := range claims {
@@ -1215,6 +1227,10 @@ func (s *Service) Thaw(ctx context.Context, b *Box) (*Box, error) {
 	}
 	// This call gets the box with its phones attached. Phones that fail to resume do not block the box (no room: stay frozen; broken: reclaimed).
 	s.finishDeviceThaws(tctx, fresh, claims)
+	if fromCopy {
+		// The box runs fine, but it is not what the caller thinks it is: say so first and let them decide whether to send the command again (as rescueThaw does)
+		return nil, lostCopyNotice(b.ID, copyAt)
+	}
 	return fresh, nil
 }
 
@@ -1767,7 +1783,7 @@ func (s *Service) SuspendChargedBoxes(ctx context.Context, tenantID, reason stri
 		if (!b.Employee && (!direct || b.System)) || b.Status == StatusFrozen {
 			continue
 		}
-		if err := s.freeze(ctx, b, time.Time{}, CreditsFrozenReason); err != nil {
+		if err := s.freeze(ctx, b, time.Time{}, CreditsFrozenReason, false); err != nil {
 			log.Printf("[boxes] box %s not frozen (%s), keeps running until the next settlement: %v", b.ID, reason, err)
 			continue
 		}

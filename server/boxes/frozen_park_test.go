@@ -43,6 +43,13 @@ type parkHost struct {
 	// thaw500: thaws on this host (of boxes parked here, or S3 imports with source) answer HTTP 500 with this text
 	// (e.g. vmctl thaw timing out waiting for the Firecracker API socket); the parked copy stays untouched, and export, cold snapshot and start work as usual
 	thaw500 string
+	// vmDead: this box still holds its slot but its Firecracker died (killed by the kernel); diskOnly: parked with only its data disk left (the real hostd's parkDead):
+	// thaw and export both answer 500, a cold snapshot works
+	vmDead, diskOnly map[string]bool
+	// stuck: this box's Firecracker hangs and cannot save its memory: a freeze ends it and keeps only the data disk
+	stuck map[string]bool
+	// freeze500: freezes on this host answer HTTP 500 with this text and the box stays where it is
+	freeze500 string
 }
 
 // parkHostd is one server playing several hosts (told apart by hostd token). Export answers 202 the first time and 200 when done the second time; a thaw with source imports from the shared s3.
@@ -79,11 +86,38 @@ type parkHostd struct {
 	diskFree map[string]int64
 }
 
+// killVM: id's VM died on hostID while still holding its slot. parkDead: hostd kept its data disk and released the slot. loseVM: it is gone from the host altogether.
+func (f *parkHostd) killVM(hostID, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hosts[hostID].vmDead[id] = true
+}
+
+func (f *parkHostd) parkDead(hostID, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.hosts[hostID]
+	delete(st.running, id)
+	delete(st.vmDead, id)
+	st.parked[id], st.diskOnly[id] = true, true
+}
+
+func (f *parkHostd) loseVM(hostID, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.hosts[hostID]
+	delete(st.running, id)
+	delete(st.parked, id)
+	delete(st.exported, id)
+	delete(st.vmDead, id)
+	delete(st.diskOnly, id)
+}
+
 func newParkHostd(h *harness, hostIDs ...string) *parkHostd {
 	f := &parkHostd{h: h, hosts: map[string]*parkHost{}, s3: map[string]string{}, evicts: map[string][]string{}, features: map[string][]string{}, egress: map[string]string{}, egressAddr: map[string]string{}, egressHeld: map[string]bool{}, s3Dedicated: map[string]bool{}, instanceTypes: map[string]string{},
 		diskFree: map[string]int64{}}
 	for _, id := range hostIDs {
-		f.hosts[id] = &parkHost{running: map[string]int{}, parked: map[string]bool{}, exported: map[string]string{}, exports: map[string]int{}, colds: map[string]int{}}
+		f.hosts[id] = &parkHost{running: map[string]int{}, parked: map[string]bool{}, exported: map[string]string{}, exports: map[string]int{}, colds: map[string]int{}, vmDead: map[string]bool{}, diskOnly: map[string]bool{}, stuck: map[string]bool{}}
 	}
 	return f
 }
@@ -256,9 +290,23 @@ func (f *parkHostd) handler() http.Handler {
 			id = body.BoxID
 			reply(200, endpoint(slot))
 		case r.Method == "POST" && op == "freeze":
+			var body struct{ DiskOnly bool }
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
+			if _, running := st.running[id]; !running && !st.parked[id] {
+				f.mu.Unlock()
+				reply(404, map[string]string{"error": "box_not_found"})
+				return
+			}
+			if st.freeze500 != "" {
+				defer f.mu.Unlock()
+				reply(500, map[string]string{"error": "freeze_failed", "detail": st.freeze500})
+				return
+			}
 			delete(st.running, id)
 			st.parked[id] = true
+			// An older hostd does not know the parameter and saves the memory too
+			st.diskOnly[id] = st.stuck[id] || st.diskOnly[id] || (body.DiskOnly && slices.Contains(f.features[hostID], HostFeatureParkDead))
 			// Freezing again makes a new parked copy that is not exported yet (the real hostd writes exported empty on freeze)
 			delete(st.exported, id)
 			delete(st.exports, id)
@@ -291,6 +339,10 @@ func (f *parkHostd) handler() http.Handler {
 			}
 			if st.draining || st.full || (st.fullUnlessEvict && len(body.Evict) == 0) || len(body.Evict) < st.thawNeedsEvict {
 				reply(409, map[string]string{"error": "no_capacity"})
+				return
+			}
+			if st.diskOnly[id] {
+				reply(500, map[string]string{"error": "disk_only: its VM is gone, only its disk is left"})
 				return
 			}
 			if st.thaw500 != "" {
@@ -333,6 +385,10 @@ func (f *parkHostd) handler() http.Handler {
 				reply(404, map[string]string{"error": "box_not_found"})
 				return
 			}
+			if st.diskOnly[id] {
+				reply(500, map[string]string{"error": "disk_only: its VM is gone, only its disk is left"})
+				return
+			}
 			if uri := st.exported[id]; uri != "" {
 				reply(200, map[string]any{"vmId": id, "state": "exported", "uri": uri})
 				return
@@ -355,13 +411,15 @@ func (f *parkHostd) handler() http.Handler {
 			f.mu.Lock()
 			delete(st.running, id)
 			delete(st.parked, id)
+			delete(st.vmDead, id)
+			delete(st.diskOnly, id)
 			f.mu.Unlock()
 			reply(200, map[string]any{"ok": true})
 		case r.Method == "GET":
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if slot, ok := st.running[id]; ok {
-				reply(200, map[string]any{"slot": slot, "vmId": id, "state": "running", "firecrackerAlive": true})
+				reply(200, map[string]any{"slot": slot, "vmId": id, "state": "running", "firecrackerAlive": !st.vmDead[id]})
 				return
 			}
 			if st.parked[id] {

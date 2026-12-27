@@ -75,7 +75,7 @@ func TestHostdClient(t *testing.T) {
 	if err := c.Terminate(ctx, host, "gone"); err != nil {
 		t.Fatalf("terminate of a gone box must be fine: %v", err)
 	}
-	if err := c.Freeze(ctx, host, "b1"); err != nil {
+	if err := c.Freeze(ctx, host, "b1", false); err != nil {
 		t.Fatal(err)
 	}
 	if p, err := c.Thaw(ctx, host, "b1", nil, nil); err != nil || p.Endpoint.IP != "" {

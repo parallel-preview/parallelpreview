@@ -19,7 +19,10 @@ import (
 //  1. Take a cold snapshot of /work from the parked copy (or its export; if the original host cannot, take it from the export on another host);
 //  2. Archive, then cold-boot back into the same box (same id, same URLs, the same path as cold.go), rerunning the background commands that were running when it froze;
 //  3. Tell the agent plainly: /work is back, but in-memory state and half-run programs from the moment of freezing are gone, and the command must be sent again.
-// If the cold snapshot fails too, the box is marked interrupted (with the parameters to reopen it), saying /work was not recovered, instead of staying stuck in frozen.
+// If the cold snapshot fails too, the box goes back to the export of an earlier freeze if S3 has one (lost_box.go); only without one is it marked interrupted (with the
+// parameters to reopen it), saying /work was not recovered, instead of staying stuck in frozen.
+//
+// Boxes with only their data disk left on the host (diskOnly) come here too: there is no memory to resume, and hostd answers 5xx to both a thaw and an export.
 
 var (
 	// thawRescueSnapMax: the longest the rescue waits for the cold snapshot (the caller is waiting; boxes with a lot of changes in /work usually take tens of seconds to minutes)
@@ -56,6 +59,21 @@ func (s *Service) rescueThaw(ctx context.Context, b *Box, cause error) (*Box, er
 
 	if !s.rescueColdSnap(ctx, b) {
 		reason := fmt.Sprintf("it could not resume from its frozen state (%s), and its /work could not be saved from the frozen copy either, so the files in /work are lost", why)
+		if b.ParkedURI == "" {
+			back, err := s.lostOnHost(ctx, b, reason)
+			if err != nil {
+				return nil, fmt.Errorf("box %s could not resume from its frozen state (%s): %w", b.ID, why, err)
+			}
+			if at, ok := lostCopyAt(back); ok {
+				// The copy on the host cannot be resumed, exported or snapshotted: drop it now that S3 has one, or no host (including this one) could import the box
+				if err := s.terminatePlacement(ctx, b); err != nil {
+					log.Printf("[boxes] drop the unusable copy of %s: %v", b.ID, err)
+				}
+				return nil, userErr(409, "box %s could not resume from its frozen state (%s), and its /work could not be saved from it either. "+
+					"The last copy of the box saved to S3, from %s, is still there: the next call on the box resumes it from that copy. This call did not run.", b.ID, why, at.Format(time.RFC3339))
+			}
+			return nil, interruptedErr(back)
+		}
 		if err := s.MarkInterrupted(ctx, b, reason); err != nil {
 			log.Printf("[boxes] mark %s interrupted after a failed resume: %v", b.ID, err)
 		}
@@ -80,7 +98,7 @@ func (s *Service) rescueThaw(ctx context.Context, b *Box, cause error) (*Box, er
 	}
 	log.Printf("[boxes] box %s started again from the /work it had when it froze", b.ID)
 	return nil, userErr(409, "box %s could not resume from its frozen state (%s), so it was started again from a copy of its /work taken from the frozen box. "+
-		"Files under /work are back as they were when it froze; what was only in memory (running programs, unsaved progress, files outside /work) is gone. "+
+		"Files under /work are back as they were when it last ran; what was only in memory (running programs, unsaved progress, files outside /work) is gone. "+
 		"Background commands that were running were started again from the beginning (sandbox_procs lists them). "+
 		"The box is ready again at the same id and URLs: this call did not run, send it again.", b.ID, why)
 }

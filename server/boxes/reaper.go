@@ -16,6 +16,7 @@ import (
 //   1. Expired takeovers are closed.
 //   2. Boxes (spare or cold start) that have not reported 5 minutes after boot are retired; the spare pool refills.
 //   3. Reported boxes with no heartbeat for 3 minutes: check EC2; if the machine is gone, or it is there but boxd does not answer, mark interrupted. Stopping boxes are not checked.
+//      On microVM hosts such a box comes back from its data disk or its export on S3 instead (lost_box.go, archiveUnanswering).
 //   4. Cold-started boxes that reported but whose claim has not succeeded are claimed again (control restarted midway).
 //   5. Machines tagged psbx:box that are missing from the table or already final (orphans) are terminated; live boxes whose machine is gone are marked interrupted.
 //   6. Boxes running longer than 10 hours get a fresh ECR token.
@@ -201,15 +202,15 @@ func (r *Reaper) checkMicroVM(ctx context.Context, list []*Box, now time.Time) {
 		}
 		if now.Sub(b.UpdatedAt) > heartbeatDeadline {
 			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			st, err := s.microvm.Describe(dctx, b)
+			_, err := s.microvm.Describe(dctx, b)
 			cancel()
 			switch {
 			case errors.Is(err, placement.ErrNotFound):
-				_ = s.MarkInterrupted(ctx, b, "vm gone on host")
+				if _, err := s.lostOnHost(ctx, b, vmGoneReason); err != nil {
+					log.Printf("[reaper] box %s is gone from its host: %v", b.ID, err)
+				}
 			case err != nil:
 				log.Printf("[reaper] describe %s on host: %v", b.ID, err)
-			case !st.FirecrackerAlive && st.State == "running":
-				_ = s.MarkInterrupted(ctx, b, "firecracker died on host")
 			default:
 				hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
 				_, herr := s.boxd.Health(hctx, b, s.signer.BootToken(b.ID))
@@ -628,7 +629,7 @@ func (r *Reaper) checkDedicated(ctx context.Context, list []*Box) {
 	}
 }
 
-// checkHosts: hosts whose heartbeat has been gone too long and whose machine cannot be reached are marked gone, and all their boxes interrupted (like a vanished machine above).
+// checkHosts: hosts whose heartbeat has been gone too long and whose machine cannot be reached are marked gone; their boxes go back to their exports on S3, and those without one are interrupted (lostOnHost).
 // Machines marked gone are terminated by the host pool as unclaimed (reapOrphans), taking the boxes' /work with them, so gone is only for machines that are really gone.
 func (r *Reaper) checkHosts(ctx context.Context) {
 	s := r.svc
@@ -670,37 +671,31 @@ func (r *Reaper) checkHosts(ctx context.Context) {
 				log.Printf("[reaper] box %s on gone host %s stays frozen (exported to %s)", b.ID, h.HostID, b.ParkedURI)
 				continue
 			}
-			if _, err := s.store.Transition(ctx, b.ID, EvInterrupt, "host gone"); err != nil {
-				log.Printf("[reaper] interrupt %s: %v", b.ID, err)
+			if _, err := s.lostOnHost(ctx, b, "host gone"); err != nil {
+				log.Printf("[reaper] box %s on gone host %s: %v", b.ID, h.HostID, err)
 			}
-			_, _ = s.store.CancelOpenTakeoversByBox(ctx, b.ID)
-			_ = s.store.CancelWaitingReviewsByBox(ctx, b.ID, ReviewClosedByPlatform, "its host is gone")
 		}
 	}
 }
 
 // archiveUnanswering: the VM is still on the host and Firecracker is alive, but boxd has not answered for heartbeatDeadline (memory exhausted in the box,
-// boxd killed and the like). Treat it like a box someone stopped: freeze it (hostd snapshots from outside, even if sync is impossible inside), mark it to stop, and archive with a cold snapshot next round;
-// any open reboots the same box from its data disk with /work intact, background commands running at freeze time rerun, and the handover stays. Only if it cannot be archived or frozen
-// is it marked interrupted (then hostd removes the VM along with /work).
+// boxd killed and the like). Its memory is not worth coming back to, so it is treated like a box whose VM died (lost_box.go): the host keeps its data disk, it is
+// marked to archive, and any later call boots the same box from that disk with /work intact, rerunning the background commands; the handover stays.
+// While nothing can take a cold snapshot, the memory is frozen along with it, since that is then its only way back.
+// If the host cannot park it, nothing is thrown away: the VM stays where it is and the next round tries again.
 func (r *Reaper) archiveUnanswering(ctx context.Context, b *Box) {
 	s := r.svc
 	reason := "boxd unreachable for " + heartbeatDeadline.String()
-	if !s.canArchive(ctx, b) {
-		_ = s.MarkInterrupted(ctx, b, reason)
+	if err := s.freezeToStop(ctx, b, reason, s.canArchive(ctx, b)); err != nil {
+		log.Printf("[reaper] ALERT box %s: %s, and its host could not set it aside yet; it stays there with /work and the next round tries again: %v", b.ID, reason, err)
 		return
 	}
-	if err := s.freezeToStop(ctx, b, reason); err != nil {
-		log.Printf("[reaper] box %s: %s and it could not be frozen to keep /work: %v", b.ID, reason, err)
-		_ = s.MarkInterrupted(ctx, b, reason)
-		return
+	if _, ok := lostCopyAt(b); ok {
+		return // it was already gone from its host and now points at its export
 	}
-	if err := s.store.RequestStop(ctx, b.ID, reason); err != nil {
-		log.Printf("[reaper] box %s: frozen after %s but not marked to archive: %v", b.ID, reason, err)
-		return
-	}
-	s.recordNow(ctx, b, eventFields{Kind: EventStop, Summary: reason + "; frozen and archived with /work, the next call boots it again from its disk"})
-	log.Printf("[reaper] ALERT box %s: %s; frozen and archiving it with /work, the next call boots it again from its disk", b.ID, reason)
+	s.archiveFromDisk(ctx, b, reason)
+	s.recordNow(ctx, b, eventFields{Kind: EventStop, Summary: reason + "; set aside with /work, the next call boots it again from its disk"})
+	log.Printf("[reaper] ALERT box %s: %s; set aside with /work, the next call boots it again from its disk", b.ID, reason)
 }
 
 // machineAnswerWait: how long to wait when asking a host directly (hostd and its boxes in parallel).

@@ -171,8 +171,14 @@ func (c *HostdClient) Terminate(ctx context.Context, host Target, boxID string) 
 	return err
 }
 
-func (c *HostdClient) Freeze(ctx context.Context, host Target, boxID string) error {
-	return c.do(ctx, host, http.MethodPost, "/v1/boxes/"+boxID+"/freeze", nil, nil)
+// Freeze parks a running box. diskOnly keeps just its data disk (hostd syncs, ends the VM and saves no memory): the box can only be
+// booted again from a cold snapshot of that disk. Older hostd ignores the parameter and saves the memory as well.
+func (c *HostdClient) Freeze(ctx context.Context, host Target, boxID string, diskOnly bool) error {
+	var body any
+	if diskOnly {
+		body = map[string]bool{"diskOnly": true}
+	}
+	return c.do(ctx, host, http.MethodPost, "/v1/boxes/"+boxID+"/freeze", body, nil)
 }
 
 // ThawSource is a restore on another host: the S3 prefix of the box's export, the box's user-data (bootToken is

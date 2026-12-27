@@ -33,6 +33,8 @@ type HostVMReport struct {
 	Parked      bool   `json:"parked"`
 	// FirecrackerAlive: the Firecracker process of the VM in the slot is still running (parked boxes have none).
 	FirecrackerAlive bool `json:"firecrackerAlive"`
+	// DiskOnly: only the data disk of this parked box is left, its VM is gone (hostd's HostFeatureParkDead).
+	DiskOnly bool `json:"diskOnly"`
 	// Exported is the S3 prefix a parked box was exported to (an export control requested finishes in the background and the heartbeat carries it back).
 	Exported string `json:"exported"`
 	// BurstSlotMs is the cumulative extra slot·milliseconds this box used on this host through automatic burst (hostd
@@ -138,7 +140,7 @@ func (a *InternalAPI) hostReport(c *gin.Context) {
 	}
 	// What a box looks like on its host follows the report (hostvms.go): boxes already parked are recorded frozen first, so their export locations can be recorded.
 	at, _ := time.Parse(time.RFC3339, rep.At)
-	a.svc.ReconcileHostVMs(ctx, id, at, rep.Spot != nil, rep.VMs)
+	a.svc.ReconcileHostVMs(ctx, id, at, rep)
 	recorded, err := a.svc.store.RecordParkedExports(ctx, id, exported)
 	if err != nil {
 		log.Printf("[hosts] host %s parked exports: %v", id, err)
