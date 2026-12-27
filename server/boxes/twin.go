@@ -192,11 +192,14 @@ func (s *Store) twinRemoved(ctx context.Context, tenantID, boxID string) ([]stri
 }
 
 // ResumeTwinRuns marks runs a stopped server left halfway as failed: the owner is already reviewing that version, so
-// they do not run again.
+// they do not run again. It also takes the twin's points out of the reports they were sent in (twin_apart.go).
 func (s *Service) ResumeTwinRuns(ctx context.Context) {
 	if _, err := s.store.db.ExecContext(ctx, `UPDATE twin_runs SET status='failed', error='the server restarted while it was testing', updated_at=now()
 		WHERE status='testing' AND updated_at < now() - interval '2 minutes'`); err != nil {
 		log.Printf("[twin] close unfinished runs: %v", err)
+	}
+	if err := s.takeSentTwinPointsApart(ctx); err != nil {
+		log.Printf("[twin] take the twin's points out of reports: %v", err)
 	}
 }
 

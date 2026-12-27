@@ -165,11 +165,7 @@ func (s *Service) addTwinReport(ctx context.Context, t reportTarget, report *Hum
 	if t.publishID != "" || !ownWords(t.tenantID, report.From) {
 		return
 	}
-	points, err := s.store.twinPoints(ctx, report.ReviewID)
-	if err != nil {
-		log.Printf("[twin] the twin's points on the version of report %s: %v", report.ID, err)
-	}
-	words, _ := reportScript(report, points, false)
+	words, _ := reportScript(report, false)
 	it := TwinCorpusItem{Kind: twin.KindReport, ReportID: report.ID, From: report.From, Text: words, DesignID: t.designID, Source: "ParallelPreview report"}
 	handed := `SELECT d.topic || E'\n' || v.note FROM design_versions v JOIN designs d ON d.id = v.design_id WHERE d.tenant_id=$1 AND v.id=$2`
 	if t.box != nil {
@@ -183,11 +179,6 @@ func (s *Service) addTwinReport(ctx context.Context, t reportTarget, report *Hum
 		log.Printf("[twin] store report %s: %v", report.ID, err)
 	}
 }
-
-// twinNotePrefix starts the id of a point the review twin picked, in a report; the rest is twin_findings.id. A report
-// sent from a page loaded before the twin's points had a report of their own holds them beside the owner's words, and
-// so do the conversations kept on the owner's computer (adapter/twin-capture.mjs).
-const twinNotePrefix = "twin-"
 
 // twinPoints are the points the review twin picked on this version, as it wrote them (id → text).
 func (s *Store) twinPoints(ctx context.Context, reviewID string) (map[string]string, error) {
@@ -272,10 +263,9 @@ func (s *Store) settleTwinPoints(ctx context.Context, tenantID, boxID, reviewID 
 type reportPicture struct{ label, key string }
 
 // reportScript is what the person said themselves in a report: what they wrote, their circled points and the words on
-// the pictures, and what they said in recordings. points are what the review twin picked on this version as it wrote
-// them: one whose text the person left alone is not their words. withPictures gives the pictures too: a point says which
+// the pictures, and what they said in recordings. withPictures gives the pictures too: a point says which
 // one it is drawn on, and what they said in a recording carries the time, to match the pictures of that moment.
-func reportScript(report *HumanReport, points map[string]string, withPictures bool) (string, []reportPicture) {
+func reportScript(report *HumanReport, withPictures bool) (string, []reportPicture) {
 	var b strings.Builder
 	var pics, laser, tap []reportPicture
 	if text := strings.TrimSpace(report.Text); text != "" {
@@ -283,7 +273,6 @@ func reportScript(report *HumanReport, points map[string]string, withPictures bo
 	}
 	for _, raw := range report.Notes {
 		var note struct {
-			ID     string `json:"id"`
 			Text   string `json:"text"`
 			Image  string `json:"image"`
 			Labels []struct {
@@ -294,9 +283,6 @@ func reportScript(report *HumanReport, points map[string]string, withPictures bo
 			continue
 		}
 		text := strings.TrimSpace(note.Text)
-		if id, ok := strings.CutPrefix(note.ID, twinNotePrefix); ok && (points[id] == "" || points[id] == text) {
-			continue
-		}
 		if text == "" && len(note.Labels) == 0 {
 			continue
 		}
@@ -486,11 +472,7 @@ func (s *Service) openTwinReport(ctx context.Context, tenantID, reportID string)
 	if err != nil {
 		return "", nil, err
 	}
-	points, err := s.store.twinPoints(ctx, row.report.ReviewID)
-	if err != nil {
-		return "", nil, err
-	}
-	script, found := reportScript(&row.report, points, true)
+	script, found := reportScript(&row.report, true)
 	pictures := make([]twin.Picture, 0, len(found))
 	for _, p := range found {
 		u, err := s.artifacts.PresignGet(ctx, p.key, time.Hour)

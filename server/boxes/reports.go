@@ -264,7 +264,6 @@ func (a *REST) acceptReport(c *gin.Context, t reportTarget, account *Principal) 
 		return
 	}
 	report.Files = map[string]ReportFile{}
-	var images []MessageImage
 	var stored []string
 	committed := false
 	defer func() {
@@ -338,14 +337,21 @@ func (a *REST) acceptReport(c *gin.Context, t reportTarget, account *Principal) 
 			}
 		}
 	}
-	// Attach the first annotated frames in the order the person made the notes.
-	for _, item := range report.Notes {
-		var note struct {
-			Image string `json:"image"`
+	sender := report.From
+	var twinSent []string
+	if t.box != nil && t.publishID == "" {
+		points, err := a.svc.store.twinPoints(ctx, report.ReviewID)
+		if err != nil {
+			WriteError(c, err)
+			return
 		}
-		_ = json.Unmarshal(item, &note)
-		if file, ok := report.Files[note.Image]; ok && strings.HasPrefix(file.ContentType, "image/") && len(images) < 4 {
-			images = append(images, MessageImage{Key: file.Key, ContentType: file.ContentType})
+		var theirs *HumanReport
+		if theirs, twinSent = takeTwinPoints(&report, points); theirs != nil {
+			if _, _, _, err := a.svc.commitReport(ctx, t, theirs, noteImages(theirs), 0); err != nil {
+				WriteError(c, err)
+				return
+			}
+			stored = withoutFiles(stored, theirs)
 		}
 	}
 	// With a replay and a box that can play it (boxd reports replay-render): record "video being generated" first, and ReplayRenderer fills in video when done. Designs have no box to play in.
@@ -369,7 +375,7 @@ func (a *REST) acceptReport(c *gin.Context, t reportTarget, account *Principal) 
 			}
 		}
 	}
-	organize, inserted, summary, err := a.svc.commitReport(ctx, t, &report, images, replayPending)
+	organize, inserted, summary, err := a.svc.commitReport(ctx, t, &report, noteImages(&report), replayPending)
 	if err != nil {
 		WriteError(c, err)
 		return
@@ -397,6 +403,9 @@ func (a *REST) acceptReport(c *gin.Context, t reportTarget, account *Principal) 
 	} else {
 		log.Printf("[design] report tenant=%s design=%s version=%s report=%s client=%s", t.tenantID, t.designID, report.ReviewID, report.ID, a.svc.reportClient(ctx, t, report.ReviewID))
 	}
+	if len(twinSent) > 0 {
+		a.svc.settleTwinPoints(context.WithoutCancel(ctx), t.tenantID, t.box.ID, report.ReviewID, twinSent, ownWords(t.tenantID, sender))
+	}
 	// The owner's own reports are also material for the review twin to learn the person's style (twin_learn.go)
 	a.svc.addTwinReport(context.WithoutCancel(ctx), t, &report)
 	// Recording thumbnails, laser-pointer and click-moment frames: ask the recording view service to start capturing now, so they are mostly ready by the time the AI reads the report.
@@ -411,6 +420,14 @@ func (a *REST) reportAccepted(c *gin.Context, t reportTarget, reportID string) {
 		return
 	}
 	a.reportSent(c, t, reportID)
+}
+
+// reportSummary is a report in one line: what the person wrote, else how much is in it.
+func reportSummary(report *HumanReport) string {
+	if text := strings.TrimSpace(report.Text); text != "" {
+		return text
+	}
+	return fmt.Sprintf("%d annotated notes and %d recordings", len(report.Notes), len(report.Recordings))
 }
 
 // commitReport records one report, with files already stored, in a single transaction: closes the handoff's round (or accepts it as a follow-up)
@@ -499,10 +516,7 @@ func (s *Service) commitReport(ctx context.Context, t reportTarget, report *Huma
 			}
 		}
 	}
-	summary = strings.TrimSpace(report.Text)
-	if summary == "" {
-		summary = fmt.Sprintf("%d annotated notes and %d recordings", len(report.Notes), len(report.Recordings))
-	}
+	summary = reportSummary(report)
 	text := reviewFeedbackText(summary)
 	switch {
 	case design != nil:

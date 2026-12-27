@@ -19,7 +19,7 @@ func TestWordsSaidToTheProductAreNotFeedback(t *testing.T) {
 		}
 	}
 	for _, withPictures := range []bool{true, false} {
-		script, _ := reportScript(report, nil, withPictures)
+		script, _ := reportScript(report, withPictures)
 		if strings.Contains(script, "yesterday") || !strings.Contains(script, "put refunds on top") {
 			t.Fatalf("withPictures=%v:\n%s", withPictures, script)
 		}

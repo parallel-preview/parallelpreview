@@ -325,7 +325,7 @@ func TestTwinLearnsOnlyFromThePersonsReviewsAgainstPostgres(t *testing.T) {
 
 	rev := webReview(t, h, b, "列表改好了")
 	report := &HumanReport{ID: "rep-1", ReviewID: rev.ID, Text: "這個 gap 太大了，改好就過", From: &ReportSender{Kind: "account", TenantID: b.TenantID},
-		Notes: []json.RawMessage{json.RawMessage(`{"id":"twin-abc","text":"我分不清這個按鈕是什麼"}`), json.RawMessage(`{"id":"n1","text":"","labels":[{"text":"拿掉"}]}`)}}
+		Notes: []json.RawMessage{json.RawMessage(`{"id":"n1","text":"","labels":[{"text":"拿掉"}]}`)}}
 	target := reportTarget{tenantID: b.TenantID, box: b}
 	h.svc.addTwinReport(ctx, target, report)
 	h.svc.addTwinReport(ctx, target, &HumanReport{ID: "rep-2", ReviewID: rev.ID, Text: "我是別人", From: &ReportSender{Kind: "guest", Name: "同事"}})
@@ -343,7 +343,7 @@ func TestTwinLearnsOnlyFromThePersonsReviewsAgainstPostgres(t *testing.T) {
 	}
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	if len(read) != 1 || strings.Contains(read[0], "我分不清") || !strings.Contains(read[0], "拿掉") || !strings.Contains(read[0], "列表改好了") {
+	if len(read) != 1 || !strings.Contains(read[0], "拿掉") || !strings.Contains(read[0], "列表改好了") {
 		t.Fatalf("read = %q", read)
 	}
 	var notes, unprofiled int
@@ -549,6 +549,113 @@ func TestTwinRemembersThePointsThePersonThrewOutAgainstPostgres(t *testing.T) {
 	_, brief := twin.TwinPrompt(about)
 	if err != nil || !strings.Contains(brief, "never raise them again:\n- 按鈕顏色太淡\n- 沒有說明文字\n") {
 		t.Fatalf("brief = %s %v", brief, err)
+	}
+}
+
+// The twin's points and the person's words are kept in two reports, also when a page sent them in one: a point the person
+// reworded is theirs, a report with nothing else in it is the twin's as a whole. Reports stored with both are taken
+// apart when the server starts, once, and are not given to the AI again.
+func TestTwinPointsLeaveThePersonsReportAgainstPostgres(t *testing.T) {
+	h, b, _, owner := twinFixture(t)
+	ctx := context.Background()
+	give := func() *Review {
+		t.Helper()
+		rev := webReview(t, h, b, "新的一版")
+		if _, err := h.pool.Exec(`INSERT INTO twin_runs(review_id,tenant_id,box_id,status) VALUES($1,$2,$3,'ready')`, rev.ID, b.TenantID, b.ID); err != nil {
+			t.Fatal(err)
+		}
+		for i, text := range []string{"間距太大", "標題太大", "沒有說明文字"} {
+			if _, err := h.pool.Exec(`INSERT INTO twin_findings(id,review_id,position,step,text) VALUES($1,$2,$3,1,$4)`, rev.ID+string(rune('a'+i)), rev.ID, i, text); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rev
+	}
+	note := func(id, text, image string) json.RawMessage {
+		raw, _ := json.Marshal(map[string]string{"id": id, "text": text, "image": image})
+		return raw
+	}
+	mixed := func(rev *Review, id, text string) HumanReport {
+		return HumanReport{ID: id, ReviewID: rev.ID, Text: text, Recordings: []json.RawMessage{}, Notes: []json.RawMessage{
+			note("twin-"+rev.ID+"a", "間距太大", "file_0"), note("twin-"+rev.ID+"b", "標題太大，縮小一半", ""), note("n1", "這個拿掉", "file_1")}}
+	}
+	// every report on a version: who it is from, its text, its notes and pictures, and whether the AI has it
+	stored := func(rev *Review) string {
+		t.Helper()
+		rows, err := h.pool.Query(`SELECT report, images, delivered_at IS NOT NULL FROM box_messages WHERE tenant_id=$1 AND report->>'reviewId'=$2 ORDER BY report->'from'->>'kind'`, b.TenantID, rev.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var raw, images []byte
+			var delivered bool
+			if err := rows.Scan(&raw, &images, &delivered); err != nil {
+				t.Fatal(err)
+			}
+			var r HumanReport
+			var pictures []MessageImage
+			if json.Unmarshal(raw, &r) != nil || json.Unmarshal(images, &pictures) != nil {
+				t.Fatalf("stored report: %s %s", raw, images)
+			}
+			line := r.From.Kind + " " + r.ID + " " + r.Text + ":"
+			for _, n := range r.Notes {
+				var v struct{ ID, Text string }
+				_ = json.Unmarshal(n, &v)
+				line += " " + strings.ReplaceAll(v.ID, rev.ID, "") + "=" + v.Text
+			}
+			out = append(out, fmt.Sprintf("%s files=%d pictures=%d delivered=%v", line, len(r.Files), len(pictures), delivered))
+		}
+		return strings.Join(out, "\n")
+	}
+	outcomes := func(rev *Review) string {
+		t.Helper()
+		var out string
+		if err := h.pool.QueryRow(`SELECT string_agg(outcome, ',' ORDER BY position) FROM twin_findings WHERE review_id=$1`, rev.ID).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	rev := give()
+	files := map[string][]byte{"file_0": []byte("\x89PNG\r\n\x1a\n0"), "file_1": []byte("\x89PNG\r\n\x1a\n1")}
+	for range 2 { // sent again after a lost answer: the same two reports
+		if out := postReport(t, h, owner, b.ID, mixed(rev, "rep-1", "整頁再清爽一點"), files); out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"reportId":"rep-1"`) {
+			t.Fatalf("report: %d %s", out.Code, out.Body.String())
+		}
+	}
+	if got := stored(rev); got != "account rep-1 整頁再清爽一點: b=標題太大，縮小一半 n1=這個拿掉 files=1 pictures=1 delivered=false\n"+
+		"twin twin-rep-1 : twin-a=間距太大 files=1 pictures=1 delivered=false" {
+		t.Fatalf("stored:\n%s", got)
+	}
+	if got := outcomes(rev); got != "sent,sent,removed" {
+		t.Fatalf("outcomes = %q", got)
+	}
+
+	rev = give()
+	only := HumanReport{ID: "rep-2", ReviewID: rev.ID, Notes: []json.RawMessage{note("twin-"+rev.ID+"a", "間距太大", "")}, Recordings: []json.RawMessage{}}
+	if out := postReport(t, h, owner, b.ID, only, nil); out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"reportId":"rep-2"`) {
+		t.Fatalf("only the twin's: %d %s", out.Code, out.Body.String())
+	}
+	if got := stored(rev); got != "twin rep-2 : twin-a=間距太大 files=0 pictures=0 delivered=false" {
+		t.Fatalf("stored:\n%s", got)
+	}
+
+	rev = give()
+	old := mixed(rev, "rep-3", "")
+	old.From = &ReportSender{Kind: SenderAccount, TenantID: b.TenantID}
+	old.Files = map[string]ReportFile{"file_0": {Key: "k/0", ContentType: "image/png"}, "file_1": {Key: "k/1", ContentType: "image/png"}}
+	raw, _ := json.Marshal(old)
+	if _, err := h.pool.Exec(`INSERT INTO box_messages(tenant_id,box_id,sender,text,images,report,report_id,delivered_at) VALUES($1,$2,'human','x','[]',$3,'rep-3',now())`, b.TenantID, b.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		h.svc.ResumeTwinRuns(ctx)
+		if got := stored(rev); got != "account rep-3 : b=標題太大，縮小一半 n1=這個拿掉 files=1 pictures=1 delivered=true\n"+
+			"twin twin-rep-3 : twin-a=間距太大 files=1 pictures=1 delivered=true" {
+			t.Fatalf("stored:\n%s", got)
+		}
 	}
 }
 

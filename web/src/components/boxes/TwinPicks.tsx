@@ -38,7 +38,8 @@ export function TwinPicks({ twin, boxId, receipt, byOther }: { twin: TwinPoints;
     {open && <Button className="h-11" disabled={!count || twin.sending} aria-busy={twin.sending} onClick={() => void twin.send()} data-testid="twin-send">
       {twin.sending && <LoadingSpinner />}{count ? t('twinSend', { count }) : t('twinSendNone')}
     </Button>}
-    {shown && <ReportDelivery receipt={{ ...shown, text: '' }} target={{ kind: 'box', id: boxId }} byOther={byOther} />}
+    {/* The points above are what was sent: the receipt only says where they are */}
+    {shown && <ReportDelivery receipt={{ ...shown, text: '', noteCount: 0 }} target={{ kind: 'box', id: boxId }} byOther={byOther} />}
     {viewing && <ImageLightbox url={viewing} zoomable onClose={() => { if (!closeLayer()) setViewing(''); }} />}
   </section>;
 }
