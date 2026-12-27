@@ -1,0 +1,50 @@
+# Publishes the screens to npm when a tag is pushed: review-v<version> publishes packages/review
+# (@parallelpreview/review), web-v<version> publishes web (@parallelpreview/web). Bump the package's version, commit,
+# tag and push the tag alone; web depends on review, so a release that changes both pushes review's tag first and waits
+# until the registry serves it.
+# npm trusts this workflow for both packages (trusted publishing): it publishes with a short-lived OIDC credential and
+# provenance, no stored token.
+name: Publish the screens to npm
+
+on:
+  push:
+    tags: ["review-v*", "web-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Which package the tag names
+        id: pkg
+        run: |
+          case "$GITHUB_REF_NAME" in
+            review-v*) dir=packages/review ;;
+            web-v*) dir=web ;;
+            *) echo "a tag review-v<version> or web-v<version> names the package"; exit 1 ;;
+          esac
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "name=$(node -p "require('./$dir/package.json').name")" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p "require('./$dir/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Tag names the package version
+        run: test "${GITHUB_REF_NAME#*-v}" = "${{ steps.pkg.outputs.version }}"
+      - run: npm ci
+      - run: npm test -w ${{ steps.pkg.outputs.dir }}
+      - name: Publish, unless npm already has this version (a run repeated on its tag)
+        env:
+          NAME: ${{ steps.pkg.outputs.name }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/${NAME/\//%2f}/$VERSION")" = 200 ]; then
+            echo "npm already has $NAME $VERSION"
+          else
+            npm publish -w ${{ steps.pkg.outputs.dir }} --access public
+          fi

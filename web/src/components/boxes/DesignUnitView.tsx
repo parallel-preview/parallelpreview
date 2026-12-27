@@ -56,9 +56,12 @@ interface Props {
   onRetry: () => void;
   topic: string;
   onTopicChange: (topic: string) => void;
-  // The design page's and public page's own title bar: controls holds the canvas's version, view and tools (null on narrow windows), final the
-  // final button, state "Final" or "Not final". When absent (box page) the canvas has its own row, starting with the draft's name or the dropdown to pick one
-  bar?: (parts: { controls: ReactNode; final: ReactNode; state: string }) => ReactNode;
+  // The design page's and public page's own title bar: controls holds the canvas's version, view and tools, final the final button,
+  // state "Final" or "Not final". Narrow windows only get heading (topic and version, tapped for the menu); the rest is in the menu.
+  // When absent (box page) the canvas has its own row, starting with the draft's name or the dropdown to pick one
+  bar?: (parts: { controls: ReactNode; heading: ReactNode; final: ReactNode; state: string }) => ReactNode;
+  // The page's own items in the menu on narrow windows
+  menu?: ReactNode;
   banner?: ReactNode;
   // The account that drew it
   manage?: boolean;
@@ -72,7 +75,7 @@ export function DesignUnitView(props: Props) {
   const versions = useMemo(() => current ? topicVersions(designs || [], current.topic) : [], [designs, current?.topic]);
   if (current && versions.length) return <DesignCanvas key={current.latest.designId} {...props} versions={versions} topics={topics.map((item) => item.topic)} current={current.topic} />;
   return <div className="flex min-h-0 flex-1 flex-col" data-testid="design-unit">
-    {bar?.({ controls: null, final: null, state: '' })}
+    {bar?.({ controls: null, heading: null, final: null, state: '' })}
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 p-4 sm:p-6">
       {designs ? <div className="flex flex-col items-center gap-2 rounded-[12px] bg-card px-6 py-12 text-center" data-testid="design-unit-empty">
         <PhotoIcon className="size-8 text-muted-foreground" />
@@ -85,7 +88,7 @@ export function DesignUnitView(props: Props) {
   </div>;
 }
 
-function DesignCanvas({ box, token, owner, onTopicChange, bar, banner, manage = true, versions, topics, current }: Props & { versions: Design[]; topics: string[]; current: string }) {
+function DesignCanvas({ box, token, owner, onTopicChange, bar, menu, banner, manage = true, versions, topics, current }: Props & { versions: Design[]; topics: string[]; current: string }) {
   const { t, i18n } = useTranslation();
   const latest = versions[versions.length - 1], designId = latest.designId;
   const target: ReportTarget = { kind: 'design', id: designId };
@@ -125,7 +128,9 @@ function DesignCanvas({ box, token, owner, onTopicChange, bar, banner, manage = 
     setFinalBusy(true); setFinalFailed(false);
     try { await setDesignFinal(token, latest, !isFinal); } catch { setFinalFailed(true); } finally { setFinalBusy(false); }
   };
-  const final = manage && <Button variant="outline" size="sm" disabled={finalBusy} onClick={() => void toggleFinal()} data-testid="design-final-toggle" data-final={isFinal}>{t(isFinal ? 'designUnfinalAction' : 'designFinalAction')}</Button>;
+  const finalProps = { disabled: finalBusy, onClick: () => void toggleFinal(), 'data-testid': 'design-final-toggle', 'data-final': isFinal, children: t(isFinal ? 'designUnfinalAction' : 'designFinalAction') };
+  const final = manage && <Button variant="outline" size="sm" {...finalProps} />;
+  const topicPicker = topics.length > 1 && <NativeSelect value={current} aria-label={t('boxUnit_draft')} className="max-w-64" onChange={(event) => onTopicChange(event.target.value)} data-testid="design-topic-trigger">{topics.map((item) => <option key={item} value={item}>{item}</option>)}</NativeSelect>;
   const state = manage ? t(isFinal ? 'designStateFinal' : 'designStateOpen') : '';
   const recordings = composer.draft?.recordings || [];
 
@@ -136,10 +141,10 @@ function DesignCanvas({ box, token, owner, onTopicChange, bar, banner, manage = 
       sent={reports} sending={composer.busy} onSend={(text) => composer.send(text)}
       pending={recordings.length > 0 && recordings.map((recording) => <RecordingDraft key={recording.id} recording={recording} busy={composer.busy} onDelete={() => composer.deleteRecording(recording.id)} />)}
       onAttach={composer.attachImages} nameField={!token && <GuestNameField disabled={composer.busy} />}
-      bar={bar && ((controls, isLatest) => bar({ controls, final: isLatest && final, state }))}
-      lead={topics.length > 1
-        ? <NativeSelect value={current} aria-label={t('boxUnit_draft')} className="max-w-64" onChange={(event) => onTopicChange(event.target.value)} data-testid="design-topic-trigger">{topics.map((item) => <option key={item} value={item}>{item}</option>)}</NativeSelect>
-        : <h2 className="min-w-0 truncate text-[15px] font-semibold" data-testid="design-topic">{current}</h2>}
+      title={current}
+      bar={bar && (({ controls, heading, latest: isLatest }) => bar({ controls, heading, final: !heading && isLatest && final, state }))}
+      menu={(isLatest) => <>{isLatest && manage && <button type="button" className="draft-canvas-menu-row" {...finalProps} />}{menu}{topicPicker}</>}
+      lead={topicPicker || <h2 className="min-w-0 truncate text-[15px] font-semibold" data-testid="design-topic">{current}</h2>}
       actions={(isLatest) => isLatest && final}
       banner={<>
         {banner}

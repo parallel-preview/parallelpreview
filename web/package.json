@@ -1,6 +1,6 @@
 {
   "name": "@parallelpreview/web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ParallelPreview's screens: boxes, using a version, circling and talking, designs. Runs standalone or inside another app's shell.",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -31,7 +31,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.0",
-    "@parallelpreview/review": "^0.1.0",
+    "@parallelpreview/review": "^0.2.0",
     "@rrweb/record": "^2.1.7",
     "qrcode-generator": "2.0.4",
     "radix-ui": "^1.6.0",

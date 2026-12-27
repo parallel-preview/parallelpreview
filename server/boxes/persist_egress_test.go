@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,22 @@ type fakeAddresses struct {
 	assigned map[string][]string  // eni → private IPs (gateway ENIs, legacy secondary private IPs on host ENIs)
 	enis     []*fakeENI           // gateway ENIs (DescribeNetworkInterfaces)
 	calls    []string
+	// just returned addresses: AWS's list by tag still shows them for a few seconds, and listsReleased keeps listing them
+	released      []*fakeAddr
+	listsReleased bool
+	// before is called before each step of returning an address (describe, disassociate, release): the test does something else in between; an error fails that step with it
+	before func(step, alloc string) error
+}
+
+// step asks before ahead of one step of returning an address (without the lock: before calls the same fake AWS again).
+func (f *fakeAddresses) step(name, alloc string) error {
+	f.mu.Lock()
+	before := f.before
+	f.mu.Unlock()
+	if before == nil {
+		return nil
+	}
+	return before(name, alloc)
 }
 
 // fakeENI is one ENI on a gateway machine: the first private IP of device 0 is the proxy entry. An empty instance means a
@@ -69,9 +86,20 @@ func useEgress(h *harness, addrs *fakeAddresses, stage string) {
 	h.svc.egress = newEgressNet(addrs, stage, "ap-northeast-1", nil, []byte("test-egress-secret"))
 }
 
+// planIP assigns the account the fixed IP its plan includes: in production the operator's backend calls POST /v1/egress-ips after checking the member's plan.
+func planIP(t *testing.T, h *harness, tenantID string) *EgressIP {
+	t.Helper()
+	e, err := h.svc.EnsureEgressResource(context.Background(), tenantID, "default", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
 type fakeAddr struct {
 	alloc, ip, assoc, eni, privateIP, instance string
 	tags                                       map[string]string
+	managed                                    ec2types.ServiceManaged // assigned by AWS services such as load balancers themselves, not counted against the quota
 }
 
 func (f *fakeAddresses) DescribeNetworkInterfaces(_ context.Context, in *ec2.DescribeNetworkInterfacesInput, _ ...func(*ec2.Options)) (*ec2.DescribeNetworkInterfacesOutput, error) {
@@ -179,6 +207,9 @@ func (f *fakeAddresses) AllocateAddress(_ context.Context, in *ec2.AllocateAddre
 }
 
 func (f *fakeAddresses) ReleaseAddress(_ context.Context, in *ec2.ReleaseAddressInput, _ ...func(*ec2.Options)) (*ec2.ReleaseAddressOutput, error) {
+	if err := f.step("release", aws.ToString(in.AllocationId)); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	a := f.addrs[aws.ToString(in.AllocationId)]
@@ -189,15 +220,25 @@ func (f *fakeAddresses) ReleaseAddress(_ context.Context, in *ec2.ReleaseAddress
 		return nil, awsErr("InvalidIPAddress.InUse")
 	}
 	delete(f.addrs, a.alloc)
+	f.released = append(f.released, a)
 	f.record("release %s", a.alloc)
 	return &ec2.ReleaseAddressOutput{}, nil
 }
 
 func (f *fakeAddresses) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+	if len(in.AllocationIds) == 1 {
+		if err := f.step("describe", in.AllocationIds[0]); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := &ec2.DescribeAddressesOutput{}
-	for _, a := range f.addrs {
+	addrs := slices.Collect(maps.Values(f.addrs))
+	if f.listsReleased && len(in.AllocationIds) == 0 {
+		addrs = append(addrs, f.released...)
+	}
+	for _, a := range addrs {
 		if len(in.AllocationIds) > 0 && !slices.Contains(in.AllocationIds, a.alloc) {
 			continue
 		}
@@ -210,6 +251,8 @@ func (f *fakeAddresses) DescribeAddresses(_ context.Context, in *ec2.DescribeAdd
 				have = a.eni
 			case "private-ip-address":
 				have = a.privateIP
+			case "allocation-id":
+				have = a.alloc
 			default:
 				have = a.tags[strings.TrimPrefix(name, "tag:")]
 			}
@@ -220,7 +263,7 @@ func (f *fakeAddresses) DescribeAddresses(_ context.Context, in *ec2.DescribeAdd
 		if !match {
 			continue
 		}
-		v := ec2types.Address{AllocationId: aws.String(a.alloc), PublicIp: aws.String(a.ip)}
+		v := ec2types.Address{AllocationId: aws.String(a.alloc), PublicIp: aws.String(a.ip), ServiceManaged: a.managed}
 		if a.assoc != "" {
 			v.AssociationId = aws.String(a.assoc)
 			v.NetworkInterfaceId, v.PrivateIpAddress = aws.String(a.eni), aws.String(a.privateIP)
@@ -233,7 +276,7 @@ func (f *fakeAddresses) DescribeAddresses(_ context.Context, in *ec2.DescribeAdd
 		}
 		out.Addresses = append(out.Addresses, v)
 	}
-	if len(in.AllocationIds) > 0 && len(out.Addresses) == 0 {
+	if len(out.Addresses) < len(in.AllocationIds) { // when one named id does not exist AWS fails the whole call
 		return nil, awsErr("InvalidAllocationID.NotFound")
 	}
 	return out, nil
@@ -264,6 +307,9 @@ func (f *fakeAddresses) AssociateAddress(_ context.Context, in *ec2.AssociateAdd
 }
 
 func (f *fakeAddresses) DisassociateAddress(_ context.Context, in *ec2.DisassociateAddressInput, _ ...func(*ec2.Options)) (*ec2.DisassociateAddressOutput, error) {
+	if err := f.step("disassociate", ""); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, a := range f.addrs {

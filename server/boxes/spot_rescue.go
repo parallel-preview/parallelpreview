@@ -126,9 +126,8 @@ func (s *Service) savedWorkDownload(ctx context.Context, b *Box) (Download, bool
 
 // ---- Long calls waiting on a box ----
 
-// boxCalls tracks the long calls on this control task that wait on a box, and cancels them once the box will no
-// longer answer (interrupted, stopped, frozen). When this task marks the box interrupted or frozen they are
-// cancelled on the spot (cancelBoxCalls); when another task does, the boxes table is checked every callWatchEvery.
+// boxCalls tracks the long calls on this control task that wait on a box, and cancels them once the box will no longer answer (boxGone).
+// When this task marks the box interrupted or frozen they are cancelled on the spot (cancelBoxCalls); when another task does, the boxes table is checked every callWatchEvery.
 // Nothing is checked while there are no long calls.
 type boxCalls struct {
 	mu      sync.Mutex
@@ -146,9 +145,11 @@ const callWatchEvery = 5 * time.Second
 // errBoxGone is why a long call was cancelled: the box will no longer answer (mapBoxdError returns an error for the box's current state).
 var errBoxGone = errors.New("the box will not answer: it was interrupted, stopped or frozen")
 
-// boxGone reports that a box in this state will not answer calls in flight (the VM is gone or frozen, or the host is gone).
+// boxGone reports that a box in this state will not answer calls in flight (the VM is gone or frozen, or the host is gone). A stopping box still answers:
+// whoever stops it is saving persistent folders on it (stop), and asks boxd to shut down and the VM to be reclaimed only after that. The VM is reclaimed outright, so connections of calls still waiting
+// do not drop, and they are cancelled here once it is marked terminated.
 func boxGone(status string) bool {
-	return Final(status) || status == StatusStopping || status == StatusFrozen
+	return Final(status) || status == StatusFrozen
 }
 
 // watchBoxCall returns a ctx for a long call that is cancelled once the box will no longer answer. Call the returned done when finished.

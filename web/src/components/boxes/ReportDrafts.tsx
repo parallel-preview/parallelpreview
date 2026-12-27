@@ -1,3 +1,5 @@
+import { saidToProduct } from '../../lib/reviewTalk';
+import { SaidToProductTag } from './ReviewTalkSwitch';
 import { useEffect, useState, type MutableRefObject, type ReactNode, type Ref, type RefObject, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from '../../i18n/react';
 import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, iconRegistry } from '../../shell';
@@ -18,7 +20,7 @@ import type { ReportDraft, ReviewRecording } from '../../shell';
 import type { ReportReceipt } from '../../lib/reports';
 import type { ReportTarget } from '../../lib/useReportReceipt';
 import { isAttachment } from '../../host/review';
-import { GUEST_NAME_MAX, guestName, saveGuestName } from '../../lib/reportSender';
+import { GUEST_NAME_MAX, guestName, setGuestName } from '../../lib/reportSender';
 
 // Older app versions don't have these icon names: draw nothing
 const PhotoIcon: (typeof iconRegistry)['photo'] = iconRegistry.photo ?? (() => null);
@@ -98,7 +100,7 @@ export function RecordingDraft({ recording, onDelete, busy }: { recording: Revie
         void video.current.play().catch(() => {});
       }} data-testid="recording-transcript-segment">
         <span className="w-12 shrink-0 font-mono tabular-nums text-muted-foreground">{recordingTime(segment.startMs)}</span>
-        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{segment.text}</span>
+        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{saidToProduct(recording, segment) && <SaidToProductTag />}{segment.text}</span>
       </button>)}
     </div>}
   </div>;
@@ -151,14 +153,14 @@ interface SectionProps {
 }
 
 // GuestNameField — signed-out people can leave a name before sending (optional): so whoever drew it, opened the box, and the AI know who said it; otherwise it's "Guest" plus a number.
-// The typed name is kept on this device and carried over when opening other links later.
+// It sits above the comment box and is empty every time it opens; the browser does not fill it in either (autoComplete).
 export function GuestNameField({ disabled }: { disabled: boolean }) {
   const { t } = useTranslation();
   const [name, setName] = useState(guestName);
   return <label className="flex flex-col gap-1.5" data-testid="report-guest-name">
     <span className="text-sm font-medium">{t('reportGuestName')}</span>
-    <Input className="h-11 rounded-xl border-transparent bg-muted" value={name} maxLength={GUEST_NAME_MAX} placeholder={t('reportGuestNamePlaceholder')} autoComplete="name" disabled={disabled}
-      onChange={(e) => { setName(e.target.value); saveGuestName(e.target.value); }} />
+    <Input className="h-11 rounded-xl border-transparent bg-muted" value={name} maxLength={GUEST_NAME_MAX} placeholder={t('reportGuestNamePlaceholder')} autoComplete="off" disabled={disabled}
+      onChange={(e) => { setName(e.target.value); setGuestName(e.target.value); }} />
   </label>;
 }
 
@@ -238,6 +240,7 @@ export function ReportDraftSection({ draft, text, onTextChange, onTextBlur, onTe
       </div>
     </div>)}
     {draft?.recordings.map((recording) => <RecordingDraft key={recording.id} recording={recording} busy={busy} onDelete={() => onDeleteRecording(recording.id)} />)}
+    {askName && <GuestNameField disabled={busy} />}
     {polishedShown && <div className="-mb-2 flex items-center gap-2 text-[12px] text-muted-foreground" data-testid="report-polished">
       <span className="min-w-0 truncate">{t(voice.polished?.text ? 'voicePolished' : 'voicePolishedEmpty')}</span>
       <button type="button" className="shrink-0 rounded px-1 font-medium text-primary [@media(hover:hover)]:hover:underline" onClick={voice.revertPolish} data-testid="report-polish-revert">{t('voiceRevertToRaw')}</button>
@@ -270,7 +273,6 @@ export function ReportDraftSection({ draft, text, onTextChange, onTextBlur, onTe
     {draftError && <p className="text-sm text-amber-700 dark:text-amber-300" role="status">{draftError}</p>}
     {sendError && <p className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive-text" data-testid="report-send-inline-error">{sendError}</p>}
     {hasReports && <Button variant="outline" disabled={busy} onClick={() => { clearTimeout(saveTimer.current); saveNotes(); onDiscard(); }} data-testid="review-discard">{t('reviewDiscardDraft')}</Button>}
-    {askName && <GuestNameField disabled={busy} />}
     {/* Space below for content plus the phone's bottom safe area when scrolled into view, so it doesn't touch the screen bottom or sit under the Home bar */}
     <div ref={actionsRef} className="flex gap-3" style={{ scrollMarginBottom: 'calc(1rem + var(--app-inset-bottom))' }}>
       {secondaryAction}

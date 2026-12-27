@@ -1,7 +1,7 @@
-// Who sent a report: this device's guest id is generated once and the name is remembered on this device; reports are labeled with the account name or the
+// Who sent a report: this device's guest id is generated once and the name counts only while this page is open; reports are labeled with the account name or the
 // name a guest left, guests without a name are numbered in order of their first report, and the viewer's own reports are not labeled.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { guestFrom, guestId, guestName, guestNumbers, saveGuestName, senderLabel, sendsAsGuest } from '../../src/lib/reportSender';
+import { guestFrom, guestId, guestName, guestNumbers, senderLabel, setGuestName, sendsAsGuest } from '../../src/lib/reportSender';
 
 let stored: Map<string, string>;
 beforeEach(() => {
@@ -19,13 +19,14 @@ describe('guest on this device', () => {
     expect(guestId()).not.toBe('not ok!');
   });
 
-  it('remembers the name, trimmed and at most 40 characters, and forgets an empty one', () => {
-    saveGuestName('  小明  ');
+  it('sends the name typed on this page, trimmed and at most 40 characters, and never stores it', () => {
+    setGuestName('  小明  ');
     expect(guestName()).toBe('小明');
     expect(guestFrom()).toEqual({ guestId: guestId(), name: '小明' });
-    saveGuestName('長'.repeat(50));
+    setGuestName('長'.repeat(50));
     expect(guestName()).toBe('長'.repeat(40));
-    saveGuestName('   ');
+    expect([...stored.keys()]).toEqual(['psbx.guestId']);
+    setGuestName('   ');
     expect(guestName()).toBe('');
     expect(guestFrom()).toEqual({ guestId: guestId() });
   });

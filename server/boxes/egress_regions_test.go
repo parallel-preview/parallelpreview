@@ -127,7 +127,7 @@ func TestEgressResourcesKeepTheirAWSRegionAndCrossRegionRoute(t *testing.T) {
 	if egressIPView(added).Region != "ap-east-2" {
 		t.Fatal("API view lost the actual region")
 	}
-	if err := h.svc.releaseAddress(ctx, added); err != nil {
+	if err := h.svc.releaseEgressIP(ctx, added); err != nil {
 		t.Fatal(err)
 	}
 	still, err := h.svc.TenantEgressIP(ctx, owner.TenantID)

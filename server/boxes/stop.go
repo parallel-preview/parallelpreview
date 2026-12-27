@@ -16,6 +16,8 @@ import (
 //     The reaper's next round does not wait for idle rules and takes the idle reclaim path (reaper.reclaimFrozen): once the cold snapshot is taken it is archived and kept ColdRetention from the stop,
 //     and any open brings back the same box. A waiting review is cancelled at stop, whoever stopped it (the person closing it in the app, the AI's sandbox_stop, an API key):
 //     stopping means this version will not be checked. Boxes archived by idle rules were not stopped by anyone, so their review stays waiting (cold.go).
+//   - A resident box (boxes.resident) cannot be stopped: it is a demo for one person after another, so the app's close and clear leave it alone and its
+//     review keeps waiting. To stop it, turn resident off first (PUT /v1/boxes/:id/resident {"resident": false}).
 //   - Stopping an archived box again deletes its cold snapshot (discardArchived).
 //   - Boxes that cannot be archived (on EC2, or no host can take a cold snapshot) are reclaimed on the spot and everything is deleted.
 //   - Boxes stopped by the hosted cli-worker (X-Psbx-Client: cubelv-cli-worker) are disposable: /work is not checked, nothing is archived, everything is deleted on the spot.
@@ -33,6 +35,8 @@ type StopOutcome struct {
 	Discarded bool
 	// Disposable: a box stopped by the cli-worker, deleted on the spot and not archived.
 	Disposable bool
+	// Resident: a resident box, not stopped.
+	Resident bool
 }
 
 // CLIWorkerClient is the X-Psbx-Client the hosted cli-worker sends on every request. The browser boxes and AI employee work boxes it opens are stopped when done
@@ -60,6 +64,10 @@ func (s *Service) StopAndArchive(ctx context.Context, b *Box, reason, client str
 	if b.Archived() {
 		s.discardArchived(ctx, b, reason)
 		out.Discarded = true
+		return out, nil
+	}
+	if b.Resident {
+		out.Resident = true
 		return out, nil
 	}
 	if discardsOnStop(client) {
@@ -231,6 +239,10 @@ func (o StopOutcome) Note(id string) string {
 	var b strings.Builder
 	if o.Discarded {
 		return "Deleted: this box was archived, and its archived copy is now deleted for good."
+	}
+	if o.Resident {
+		return fmt.Sprintf("Not stopped: this box is resident, a demo that stays available for the next person, and its review keeps waiting. "+
+			"To stop it, turn that off first with PUT /v1/boxes/%s/resident {\"resident\": false}.", id)
 	}
 	if o.Archived {
 		until := o.KeptUntil.UTC().Format(time.RFC3339)

@@ -102,6 +102,19 @@ func TestExpiryWarningAndStopsAtAgainstPostgres(t *testing.T) {
 	}
 }
 
+// The fixed IP was given back while the box was stopped: restoring it says its outbound address changed; not when the IP is still there, or the box used its host's address anyway.
+func TestRestoredBoxSaysItsFixedIPIsGone(t *testing.T) {
+	for _, c := range []struct {
+		was, now string
+		says     bool
+	}{{boxes.EgressDedicated, "", true}, {boxes.EgressDedicated, boxes.EgressDedicated, false}, {"", "", false}} {
+		next := restoredNext(&boxes.Box{Egress: c.was}, &boxes.Box{Egress: c.now})
+		if !strings.HasPrefix(next, "Restored: this is the same box") || strings.Contains(next, "fixed IP was given back") != c.says {
+			t.Errorf("was %q, now %q: %s", c.was, c.now, next)
+		}
+	}
+}
+
 // Starting a box says up front it is x86_64: the description's first sentence says which piece of work the
 // environment is for and the second gives the architecture; the result also has arch (arm64 images fail in the
 // box with exec format error). restore is a sandbox_start parameter.

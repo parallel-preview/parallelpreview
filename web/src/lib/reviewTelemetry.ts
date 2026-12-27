@@ -28,23 +28,52 @@ export const REVIEW_TELEMETRY = `(() => {
   window.__psbxReviewAdd = add;
   // Page status: each hand-over of the activity log ends with one psbx-status entry (ParallelPreview strips it and
   // does not record it); when the system closes the product page it goes into the log (reviewPageLog).
-  // Observe only: the longest main-thread stall in this span, how many audio captures (microphone) the page still has
-  // open, and how large the page is.
+  // The longest main-thread stall in this span, how many audio captures (microphone) the page still has open, since
+  // when it has been listening, and how large the page is.
   let beat = Date.now(), gap = 0;
   setInterval(() => { const now = Date.now(); gap = Math.max(gap, now - beat); beat = now; }, 250);
+  // The product's open microphones (including copies it made) -> whether the product itself wants each on (track.enabled).
+  // While hears is false (the reviewer is telling the AI what to change) these microphones receive silence: the product
+  // doesn't stop or change anything, the enabled it reads is still what it set, and it listens again once switched back.
+  const mics = new Map(), trackProto = window.MediaStreamTrack && window.MediaStreamTrack.prototype;
+  const enabled = trackProto && Object.getOwnPropertyDescriptor(trackProto, 'enabled');
+  let hears = true, micSince = 0;
+  const micLive = () => { mics.forEach((_, track) => { if (track.readyState !== 'live') mics.delete(track); }); return [...mics.keys()]; };
+  // When the product started listening (0 when it isn't); starting and stopping tell review-capture.js on the same page
+  // to hand it over at once instead of waiting for the next second
+  const listening = () => {
+    const now = micLive().some((track) => mics.get(track));
+    if (now === !!micSince) return;
+    micSince = now ? Date.now() : 0;
+    window.dispatchEvent(new Event('psbx-mic'));
+  };
+  const hold = (track, on) => { mics.set(track, on); if (enabled) enabled.set.call(track, on && hears); listening(); };
+  if (enabled) {
+    Object.defineProperty(trackProto, 'enabled', { configurable: true, enumerable: true,
+      get() { return mics.has(this) ? mics.get(this) : enabled.get.call(this); },
+      set(on) { if (mics.has(this)) hold(this, !!on); else enabled.set.call(this, on); } });
+    const stop = trackProto.stop, cloneTrack = trackProto.clone, cloneStream = window.MediaStream.prototype.clone;
+    trackProto.stop = function () { stop.call(this); listening(); };
+    trackProto.clone = function () { const copy = cloneTrack.call(this); if (mics.has(this)) hold(copy, mics.get(this)); return copy; };
+    window.MediaStream.prototype.clone = function () {
+      const copy = cloneStream.call(this), from = this.getAudioTracks();
+      copy.getAudioTracks().forEach((track, index) => { if (mics.has(from[index])) hold(track, mics.get(from[index])); });
+      return copy;
+    };
+    window.__psbxReviewHear = (on) => { hears = !!on; micLive().forEach((track) => enabled.set.call(track, mics.get(track) && hears)); };
+  }
   // Patched on MediaDevices.prototype: WebKit discards and recreates the navigator.mediaDevices object, so anything
   // attached to it disappears within seconds.
-  let streams = [];
   const media = window.MediaDevices && window.MediaDevices.prototype;
   if (media && typeof media.getUserMedia === 'function') {
     const getUserMedia = media.getUserMedia;
-    media.getUserMedia = function (constraints) { return getUserMedia.call(this, constraints).then((stream) => { streams.push(stream); return stream; }); };
+    media.getUserMedia = function (constraints) { return getUserMedia.call(this, constraints).then((stream) => { stream.getAudioTracks().forEach((track) => hold(track, true)); return stream; }); };
   }
   const status = () => {
-    streams = streams.filter((stream) => stream.getTracks().some((track) => track.readyState === 'live'));
-    const mic = streams.flatMap((stream) => stream.getAudioTracks()).filter((track) => track.readyState === 'live');
+    listening();
+    const mic = micLive();
     const value = {kind:'psbx-status', at: Date.now(), gap, vis: document.visibilityState, mic: mic.length, micMuted: mic.filter((track) => track.muted).length,
-      nodes: document.getElementsByTagName('*').length, path: location.pathname.slice(0, 80)};
+      ...(enabled ? { micSince, hears } : {}), nodes: document.getElementsByTagName('*').length, path: location.pathname.slice(0, 80)};
     gap = 0;
     return value;
   };

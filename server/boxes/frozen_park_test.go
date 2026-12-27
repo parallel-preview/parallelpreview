@@ -63,8 +63,12 @@ type parkHostd struct {
 	features   map[string][]string
 	egress     map[string]string
 	egressAddr map[string]string
-	// egressNotOnHost: PUT egress on these hosts answers 500 (the real hostd failed to change its nft rules)
+	// egressNotOnHost: PUT and DELETE egress on these hosts answer 500 (the real hostd failed to change its nft rules)
 	egressNotOnHost map[string]bool
+	// egressHeld are boxes whose outbound connections hostd holds (host id/box id): an export records only dedicated, without credentials (s3Dedicated),
+	// and a box restored from an export is held until control PUTs or DELETEs its egress
+	egressHeld  map[string]bool
+	s3Dedicated map[string]bool
 	// instanceTypes is the instance type reported in the heartbeat (host id → e.g. r8id.2xlarge); r8id.4xlarge if unset
 	instanceTypes map[string]string
 	// exportFormats records the format sent with each box's last export request (empty string if none)
@@ -76,7 +80,7 @@ type parkHostd struct {
 }
 
 func newParkHostd(h *harness, hostIDs ...string) *parkHostd {
-	f := &parkHostd{h: h, hosts: map[string]*parkHost{}, s3: map[string]string{}, evicts: map[string][]string{}, features: map[string][]string{}, egress: map[string]string{}, egressAddr: map[string]string{}, instanceTypes: map[string]string{},
+	f := &parkHostd{h: h, hosts: map[string]*parkHost{}, s3: map[string]string{}, evicts: map[string][]string{}, features: map[string][]string{}, egress: map[string]string{}, egressAddr: map[string]string{}, egressHeld: map[string]bool{}, s3Dedicated: map[string]bool{}, instanceTypes: map[string]string{},
 		diskFree: map[string]int64{}}
 	for _, id := range hostIDs {
 		f.hosts[id] = &parkHost{running: map[string]int{}, parked: map[string]bool{}, exported: map[string]string{}, exports: map[string]int{}, colds: map[string]int{}}
@@ -157,6 +161,7 @@ func (f *parkHostd) handler() http.Handler {
 			if running && !notOnHost {
 				f.egress[hostID+"/"+id] = body.ProxyURL
 				f.egressAddr[hostID+"/"+id] = body.ProxyAddr
+				delete(f.egressHeld, hostID+"/"+id)
 			}
 			f.mu.Unlock()
 			if notOnHost {
@@ -170,8 +175,16 @@ func (f *parkHostd) handler() http.Handler {
 			reply(200, map[string]any{"ok": true, "vmId": id, "mode": "dedicated"})
 		case op == "egress" && r.Method == "DELETE":
 			f.mu.Lock()
-			delete(f.egress, hostID+"/"+id)
+			notOnHost := f.egressNotOnHost[hostID]
+			if !notOnHost {
+				delete(f.egress, hostID+"/"+id)
+				delete(f.egressHeld, hostID+"/"+id)
+			}
 			f.mu.Unlock()
+			if notOnHost {
+				reply(500, map[string]string{"error": "egress-src.sh clear: simulated failure"})
+				return
+			}
 			reply(200, map[string]any{"ok": true})
 		case r.Method == "POST" && op == "coldsnap":
 			// Cold snapshot: only hosts that support it (features has coldSnapshot) have this route; for a box parked on this host, or with source (an export on S3)
@@ -293,6 +306,10 @@ func (f *parkHostd) handler() http.Handler {
 				return
 			}
 			imported := !st.parked[id]
+			if imported {
+				delete(f.egress, hostID+"/"+id)
+				f.egressHeld[hostID+"/"+id] = f.s3Dedicated[body.Source]
+			}
 			delete(st.parked, id)
 			slot := st.nextSlot
 			st.nextSlot++
@@ -332,6 +349,7 @@ func (f *parkHostd) handler() http.Handler {
 			uri := "s3://parallelsandbox-artifacts-dev/frozen/" + id + "/20261002T100000Z/"
 			st.exported[id] = uri
 			f.s3[uri] = id
+			f.s3Dedicated[uri] = f.egress[hostID+"/"+id] != ""
 			reply(200, map[string]any{"vmId": id, "state": "exported", "uri": uri})
 		case r.Method == "DELETE":
 			f.mu.Lock()

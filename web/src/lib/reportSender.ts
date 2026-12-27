@@ -4,14 +4,14 @@ import type { ReportFrom } from '../api/types';
 // Who sent a report: anyone with the link can give feedback; signing in only attaches a name.
 //   Account  control identifies it from the sign-in token; nothing extra to send
 //   Guest    someone not signed in who came in through a link: a fixed guest id for this device (created on first
-//            use), plus a name they enter (optional, remembered on this device and filled in next time).
+//            use), plus a name they enter (optional, counts only while this page is open and is empty every time it
+//            opens: the next report from the same device may come from someone else).
 //            Reading messages passes this id, so only reports sent from this device are visible
 // When someone came in through a handover link and this device is also signed in to an account, the report also
 // carries that account's token (the multipart field `account`); if control verifies it, the report is recorded under
 // that account.
 
 const GUEST_ID_KEY = 'psbx.guestId';
-const GUEST_NAME_KEY = 'psbx.guestName';
 const GUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 export const GUEST_NAME_MAX = 40;
 
@@ -33,17 +33,10 @@ export function guestId(): string {
   } catch { return ''; }
 }
 
-export function guestName(): string {
-  try { return localStorage.getItem(GUEST_NAME_KEY) || ''; } catch { return ''; }
-}
-
-export function saveGuestName(name: string): void {
-  const value = name.trim().slice(0, GUEST_NAME_MAX);
-  try {
-    if (value) localStorage.setItem(GUEST_NAME_KEY, value);
-    else localStorage.removeItem(GUEST_NAME_KEY);
-  } catch { /* cannot remember it; the guest types it each time */ }
-}
+// The name typed on this page. It stays when the name field closes and opens again (the comment panel on a phone) and for a second report from the same page
+let typedName = '';
+export const guestName = (): string => typedName;
+export function setGuestName(name: string): void { typedName = name.trim().slice(0, GUEST_NAME_MAX); }
 
 // Whether a report sent with this token comes from a guest: no member token (a design page while signed out), or a
 // capability token from a handover link

@@ -1182,6 +1182,10 @@ func (c *BoxdClient) Activity(ctx context.Context, b *Box, token string) (Activi
 // box without it they do not run, and say the box needs the current image.
 const FeatureTesterScreens = "tester-screens"
 
+// FeatureTesterMic: the testers' browser has a microphone, and a product that records hears a voice clip on a loop
+// (twin.MicNote tells the AI).
+const FeatureTesterMic = "tester-mic"
+
 // OpenTesterScreen opens a tester's screen and takes the first shot (Chromium takes over ten seconds in a cold box,
 // hence the long timeout).
 func (c *BoxdClient) OpenTesterScreen(ctx context.Context, b *Box, token string, req screen.OpenRequest) (*screen.Shot, error) {

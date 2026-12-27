@@ -25,6 +25,8 @@ const (
 	testerIdleMax = 15 * time.Minute
 	// testerProfileTag lets tab.go skip the platform's own headless browsers when it looks for a debug port.
 	testerProfileTag = screen.ProfileTag
+	// testerMicDir holds the testers' microphone voice, one Chinese and one English clip (made in box/image/Dockerfile).
+	testerMicDir = "/opt/psbx/fake-mic"
 )
 
 // newTesterScreens returns a box's tester screens: profiles live in /work/.sbx/testers and browsers run headless on the box's virtual display (never shown on screen).
@@ -34,6 +36,7 @@ func newTesterScreens(workDir string) *screen.Manager {
 			Chromium:   "chromium",
 			Env:        []string{"DISPLAY=" + displayNum},
 			ProfileDir: filepath.Join(workDir, ".sbx", "testers"),
+			MicDir:     testerMicDir,
 		},
 		Max:     testerScreensMax,
 		IdleMax: testerIdleMax,

@@ -18,10 +18,10 @@ import (
 //	POST   /v1/boxes/{id}/persist/{name}       mount a folder on a running box (restored to /persist/<name>)
 //	POST   /v1/boxes/{id}/persist/{name}/save  save now
 //	DELETE /v1/boxes/{id}/persist/{name}       save and unmount (it can then be mounted on another box)
-//	GET    /v1/egress-ip                       the account's dedicated egress IP (null if none)
-//	POST   /v1/egress-ip                       allocate one if there is none
-//	POST   /v1/egress-ip/proxy                 {"rotate":bool} allocate one if there is none, attach it to a gateway, return {publicIp, proxyUrl} (with egress credentials)
-//	DELETE /v1/egress-ip                       return it to AWS (a later request gets a different address; the egress credentials stop working too)
+//	GET    /v1/egress-ip                       the account's fixed egress IP (null if none)
+//	POST   /v1/egress-ip                       the same; 403 if there is none
+//	POST   /v1/egress-ip/proxy                 {"rotate":bool} attach it to a gateway, return {publicIp, proxyUrl} (with egress credentials); 403 if there is none
+//	DELETE /v1/egress-ip                       return it to AWS (one assigned later is a different address; the egress credentials stop working too)
 //	PUT    /v1/boxes/{id}/egress               {"mode":"dedicated"|"shared"}: change a running box's egress
 
 func (a *REST) registerPersist(v1 *gin.RouterGroup) {
@@ -37,7 +37,7 @@ func (a *REST) registerPersist(v1 *gin.RouterGroup) {
 	v1.GET("/egress-ips/:resourceId", a.getEgressResource)
 	v1.DELETE("/egress-ips/:resourceId", a.releaseEgressResource)
 	v1.GET("/egress-ip", a.getEgressIP)
-	v1.POST("/egress-ip", a.ensureEgressIP)
+	v1.POST("/egress-ip", a.useEgressIP)
 	v1.POST("/egress-ip/proxy", a.egressProxy)
 	v1.DELETE("/egress-ip", a.releaseEgressIP)
 	v1.PUT("/boxes/:id/egress", a.setBoxEgress)
@@ -126,8 +126,8 @@ func (a *REST) getEgressIP(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"egressIp": egressIPView(e)})
 }
 
-func (a *REST) ensureEgressIP(c *gin.Context) {
-	e, err := a.svc.EnsureEgressIP(c.Request.Context(), principal(c).TenantID)
+func (a *REST) useEgressIP(c *gin.Context) {
+	e, err := a.svc.selectEgressResource(c.Request.Context(), principal(c).TenantID, "default")
 	if err != nil {
 		WriteError(c, err)
 		return
@@ -155,7 +155,7 @@ func (a *REST) egressProxy(c *gin.Context) {
 }
 
 func (a *REST) releaseEgressIP(c *gin.Context) {
-	e, err := a.svc.ReleaseTenantEgressIP(c.Request.Context(), principal(c).TenantID)
+	e, err := a.svc.ReleaseTenantEgressResource(c.Request.Context(), principal(c).TenantID, "default")
 	if err != nil {
 		WriteError(c, err)
 		return
@@ -173,14 +173,14 @@ func (a *REST) setBoxEgress(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Mode       string `json:"mode"`
-		ResourceID string `json:"resourceId"`
+		Mode     string `json:"mode"`
+		EgressID string `json:"egressId"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "body: " + err.Error()})
 		return
 	}
-	b, err := a.svc.SetBoxEgressResource(c.Request.Context(), b, body.Mode, normalizedEgressID(body.ResourceID))
+	b, err := a.svc.SetBoxEgressResource(c.Request.Context(), b, body.Mode, normalizedEgressID(body.EgressID))
 	if err != nil {
 		WriteError(c, err)
 		return

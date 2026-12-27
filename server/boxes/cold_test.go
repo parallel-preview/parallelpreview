@@ -33,8 +33,13 @@ func coldHosts(t *testing.T, h *harness, hostIDs ...string) (*parkHostd, *frozen
 // first while the cold snapshot is in progress, the second archives it).
 func archiveBox(t *testing.T, h *harness, f *parkHostd, tenant Principal, name string) *Box {
 	t.Helper()
+	return archiveStarted(t, h, f, tenant, StartRequest{IdleTimeoutMin: 30, Name: name})
+}
+
+func archiveStarted(t *testing.T, h *harness, f *parkHostd, tenant Principal, req StartRequest) *Box {
+	t.Helper()
 	ctx := context.Background()
-	b, err := h.svc.Start(ctx, tenant, StartRequest{IdleTimeoutMin: 30, Name: name})
+	b, err := h.svc.Start(ctx, tenant, req)
 	if err != nil {
 		t.Fatal(err)
 	}

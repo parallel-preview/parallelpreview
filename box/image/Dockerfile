@@ -54,7 +54,12 @@ COPY box/image/entrypoint.sh /usr/local/bin/box-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/boxd /usr/local/bin/boxctl /usr/local/bin/psbx-mark /usr/local/bin/psbx-step /usr/local/bin/box-entrypoint.sh \
  && chmod 0644 /etc/profile.d/sandbox.sh \
  && printf 'export PATH="$PATH:/usr/local/go/bin"\n' > /etc/profile.d/go.sh \
- && mkdir -p /etc/sbx /work && touch /etc/sbx/hosts
+ && mkdir -p /etc/sbx /work && touch /etc/sbx/hosts \
+ && install -d -m 0755 /opt/psbx/fake-mic \
+ && espeak-ng -v en-us -s 150 -w /opt/psbx/fake-mic/en.wav "Hello, this is a voice input test on ParallelPreview. One, two, three." \
+ && espeak-ng -v cmn-latn-pinyin -s 150 -w /opt/psbx/fake-mic/zh.wav "你好，這是平行驗收的語音輸入測試。一、二、三。" \
+ && chmod 0644 /opt/psbx/fake-mic/en.wav /opt/psbx/fake-mic/zh.wav \
+ && test -s /opt/psbx/fake-mic/en.wav && test -s /opt/psbx/fake-mic/zh.wav
 
 ENV DISPLAY=:99 HOME=/root SBX_WORK_DIR=/work SBX_HOSTS=/etc/sbx/hosts SBX_API_PORT=9095 SBX_SCENE_PORT=80 \
     SBX_IDENTITY_FILE=/etc/sbx/identity.json SBX_DNS_RELOAD_CMD="pkill -HUP -x dnsmasq" \

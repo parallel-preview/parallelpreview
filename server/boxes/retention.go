@@ -39,7 +39,7 @@ func (s *Service) clock() time.Time {
 // Same as the reaper: frozen boxes use idleTimeoutMin, or frozenRetention if unset (from last use or freeze, whichever is later);
 // a working box frozen for credits is kept at most creditsFrozenRetention from the freeze; a running microVM box must freeze first
 // (at the earliest freezeAfter after last use), so at least until then; EC2 boxes use idleTimeoutMin or dedicatedIdleStop.
-// A box someone stopped that is frozen awaiting archive (stop.go) uses the moment it was stopped, even if resident.
+// A box someone stopped that is frozen awaiting archive (stop.go) uses the moment it was stopped.
 func (s *Service) idleStopAt(b *Box) (time.Time, bool) {
 	if stopRequested(b) {
 		return *b.StopRequestedAt, true
@@ -231,14 +231,14 @@ func (s *Service) Restore(ctx context.Context, p Principal, id string) (*Box, er
 	if !gate.Allowed {
 		return nil, userErr(402, "%s", NoCreditsMessage(gate))
 	}
-	// Make sure the fixed IP is on the gateway first; persistent folders were released when the box stopped, so check they are still free before restoring (not if another box took them)
+	// Persistent folders were released when the box stopped: check they are still free before restoring (not if another box took them); make sure the fixed IP is on the gateway first
+	if err := s.checkPersistFree(ctx, p.TenantID, b.Persist); err != nil {
+		return nil, err
+	}
 	if b.Egress == EgressDedicated {
 		if err := s.preparePinnedEgress(ctx, b); err != nil {
 			return nil, err
 		}
-	}
-	if err := s.checkPersistFree(ctx, p.TenantID, b.Persist); err != nil {
-		return nil, err
 	}
 	if err := s.store.Revive(ctx, p.TenantID, b.ID, "restored with sandbox_start", restoreWindow); err != nil {
 		if errors.Is(err, ErrNotFound) {

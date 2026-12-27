@@ -4,6 +4,7 @@ import type { SentReport } from '../../api/types';
 import { recordingTime } from '../../shell';
 import { videoPreviewUrl } from '../../host/media';
 import { MediaDownloadButton } from './MediaDownloadButton';
+import { SaidToProductTag } from './ReviewTalkSwitch';
 import { useMediaPlaybackUrl } from '../../lib/useMediaPlaybackUrl';
 
 function ReplayNote({ failed = false }: { failed?: boolean }) {
@@ -25,7 +26,7 @@ function SentRecording({ recording, files }: { recording: SentReport['recordings
       if (video.current) { video.current.currentTime = segment.startMs / 1000; void video.current.play().catch(() => {}); }
     }}>
       <span className="w-12 shrink-0 font-mono tabular-nums text-muted-foreground">{recordingTime(segment.startMs)}</span>
-      <span className="min-w-0 whitespace-pre-wrap break-words">{segment.text}</span>
+      <span className="min-w-0 whitespace-pre-wrap break-words">{segment.to === 'product' && <SaidToProductTag />}{segment.text}</span>
     </button>)}
   </div>;
 }

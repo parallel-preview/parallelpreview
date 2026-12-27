@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from '../i18n/react';
 import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, requireLogin, setPublicPageHead, useIsSignedIn, usePublicPageRoute } from '../shell';
 import { BoxCard } from '../components/boxes/BoxCard';
+import { GuestExamples } from '../components/boxes/GuestExamples';
 import { CopyBlock } from '../components/common/CopyBlock';
 import { api } from '../api/client';
 import { useAuthStore } from '../stores/authStore';
@@ -36,15 +37,15 @@ import { clearBoxes } from '../lib/clearBoxes';
 
 export function BoxesPage() {
   const { t } = useTranslation();
-  // Description and full explanation for the public tool page (/p/parallelsandbox), in this page's language; untouched inside the app
+  // Name and full explanation for the public tool page (/p/parallelsandbox), in this page's language; untouched inside the app
   const publicRoute = usePublicPageRoute();
   useEffect(() => {
     if (publicRoute.path !== '/') return;
-    setPublicPageHead({ about: t('publicPageAbout') });
+    setPublicPageHead({ title: t('publicPageTitle'), about: t('publicPageAbout') });
   }, [publicRoute.path, publicRoute.lang, t]);
   const token = useAuthStore((s) => s.session?.token || '');
   const tenantId = useAuthStore((s) => s.session?.user.tenantId || '');
-  // Public page visitors (/p/parallelsandbox): no ParallelPreview account, so the list isn't read or awaited; just an empty list and the getting-started line
+  // Public page visitors (/p/parallelsandbox): no ParallelPreview account, so the list isn't read or awaited; just two examples and the getting-started line
   const guest = !useIsSignedIn() && !token;
   const route = useRoute();
   const focusBoxId = route.name === 'box' ? route.boxId : '';
@@ -213,6 +214,9 @@ export function BoxesPage() {
   // Try it: web products open the product URL; phone and desktop apps have no URL, the product is on the box screen, so take the person straight in with input control.
   const useReview = (box: BoxSummary) => navigate(boxUsePath(box.id));
 
+  // Guests sign in before copying: once pasted to the AI it opens boxes and uses credits, and boxes must open in their own account for results to show up here
+  const loginToStart = () => requireLogin({ reason: t('boxesStartLoginReason') });
+
   const stop = async (box: BoxSummary) => {
     if (!token || !window.confirm(t(stopConfirmKey(box.status)))) return;
     await withBusy(box.id, async () => {
@@ -287,20 +291,17 @@ export function BoxesPage() {
         </ul>
       ) : loading ? (
         <p role="status" className="px-1 text-[13px] text-muted-foreground">{t('loading')}</p>
+      ) : guest ? (
+        <>
+          <GuestExamples now={now} />
+          <StartPrompt beforeCopy={loginToStart} />
+        </>
       ) : (
         <div className="flex flex-col items-center gap-2 rounded-[12px] bg-card px-6 py-12 text-center" data-testid="boxes-empty">
           <BoxIcon className="size-8 text-muted-foreground" />
           <div className="text-[14px] font-medium">{t('boxesEmpty')}</div>
           <div className="max-w-sm text-[13px] text-muted-foreground">{t('boxesEmptyHint')}</div>
-          {/* No sandboxes at all: the starting point is the person's own AI, so give the website's quickstart line directly (in all three languages) */}
-          {all.length===0 && (
-            <div className="mt-3 flex w-full max-w-md flex-col gap-2 text-left" data-testid="boxes-start">
-              <div className="text-[13px]">{t('boxesStartHint')}</div>
-              {/* Guests sign in before copying: once pasted to the AI it opens boxes and uses credits, and boxes must open in their own account for results to show up here */}
-              <CopyBlock text={t('boxesStartPrompt')} testId="boxes-start-prompt"
-                beforeCopy={guest ? () => requireLogin({ reason: t('boxesStartLoginReason') }) : undefined} />
-            </div>
-          )}
+          {all.length===0 && <div className="mt-3 w-full max-w-md text-left"><StartPrompt /></div>}
         </div>
       )}
       </div>
@@ -348,6 +349,17 @@ export function BoxesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+// StartPrompt: for someone without any box the starting point is their own AI, so give the website's quickstart line directly
+function StartPrompt({ beforeCopy }: { beforeCopy?: () => Promise<boolean> }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-2" data-testid="boxes-start">
+      <div className="text-[13px]">{t('boxesStartHint')}</div>
+      <CopyBlock text={t('boxesStartPrompt')} testId="boxes-start-prompt" beforeCopy={beforeCopy} />
     </div>
   );
 }

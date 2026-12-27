@@ -11,18 +11,22 @@ import { reviewLaserScript } from '../shell';
 // The /use page (WebReview in ReviewUsePage) only knows this interface: open, the recording source, wrap-up before
 // stopping, getting out of the way for circling, close.
 // A product page can be opened ahead of time and hidden (preload): when the list or box page shows a web handover
-// waiting for review it is loaded in advance (reviewWarm.ts); opening the same URL for "use it" reveals that page, and
-// leaving parks it hidden again, so it never has to load from scratch each time.
+// waiting for review it is loaded in advance (reviewWarm.ts); in the app, opening the same URL for "use it" reveals that
+// page, and leaving parks it hidden again, so it never has to load from scratch each time.
+// Whether a browser iframe may use the microphone is fixed the moment it loads and can't be granted or taken back later:
+// the hidden preloaded copy gets none, "use it" swaps in a copy that does (scripts, images and sign-in were all made
+// ready by the preload), and leaving closes it.
 
 export interface ReviewSurface {
   // Opens this URL ahead of time, hidden (invisible, not clickable, not recorded); does nothing if already open.
   // Resolves when it has loaded (or failed to load, or was closed); pre-opened pages load one at a time, and this is
   // what lets the next one start (reviewWarm).
   preload(url: string): Promise<void>;
-  // The product page for this URL is already open (loaded or loading): "use it" just moves it up.
+  // The product page for this URL is already open (loaded or loading): the box is awake, so "use it" need not wait for a wake-up.
   preloaded(url: string): boolean;
   open(stage: HTMLElement, url: string): Promise<void>;
-  // Leaving "use it" while this version is still waiting for the person: hide it, do not close.
+  // Leaving "use it" while this version is still waiting for the person: the app hides it without closing; a browser
+  // hides it and closes it once the last batch of the activity log is in.
   park(): void;
   source(): RecordingSource;
   // Before recording stops: ask the product page to stop replay and hand over the last batch (recorder.stop waits a
@@ -42,6 +46,37 @@ export interface ReviewSurface {
   // again if it was on.
   watchLaser(listener: (available: boolean) => void): () => void;
   laser(on: boolean): void;
+  // Since when the product has been listening on the microphone (epoch ms, 0 when it isn't; given once on subscribing). Always 0 for a product page that can't do hear.
+  watchMic(listener: (since: number) => void): () => void;
+  // Whether the product hears: when off, the product's microphone receives silence and the screen works as usual (lib/reviewTalk.ts).
+  hear(on: boolean): void;
+}
+
+// The product page's microphone: product pages in the app and in a browser hand over their page status (psbx-status) every second, all through seen.
+// After the product navigates or reloads it is a new page: when the hears it reports differs from what is wanted, say it again.
+function productMic(apply: (on: boolean) => void) {
+  let hears = true, since = 0;
+  const listeners = new Set<(since: number) => void>();
+  const setSince = (value: number) => {
+    if (since === value) return;
+    since = value;
+    listeners.forEach((listener) => listener(value));
+  };
+  return {
+    seen: (status: { micSince?: number; hears?: boolean }) => {
+      if (status.micSince === undefined) return;
+      setSince(status.micSince);
+      if (status.hears !== hears) apply(hears);
+    },
+    // This page is gone (navigated, reloaded, closed)
+    gone: () => setSince(0),
+    hear: (on: boolean) => { if (hears !== on) { hears = on; apply(on); } },
+    watch: (listener: (since: number) => void) => {
+      listeners.add(listener);
+      listener(since);
+      return () => { listeners.delete(listener); };
+    },
+  };
 }
 
 // The format written into the recording's activity log, the same shape as the product page's review telemetry events
@@ -160,9 +195,10 @@ function nativeSurface(): ReviewSurface {
   const withoutStatus = (items: unknown[]) => items.filter((item) => {
     if (!isPageStatus(item)) return true;
     pageStatus = { ...item, receivedAt: Date.now() };
+    if (laserAvailable) mic.seen(item);
     return false;
   });
-  // Laser pointer: only available when the native shell has evaluate (older ones do not, and the button is hidden).
+  // Laser pointer and whether the product hears: only available when the native shell has evaluate (older ones do not, and the button is hidden).
   let laserOn = false;
   const laserListeners = new Set<(available: boolean) => void>();
   let laserAvailable: boolean | null = null;
@@ -174,6 +210,7 @@ function nativeSurface(): ReviewSurface {
     });
   };
   const applyLaser = () => { if (laserAvailable) void nativeReview.evaluate(id, reviewLaserScript(laserOn)).catch(() => {}); };
+  const mic = productMic((on) => { if (laserAvailable) void nativeReview.evaluate(id, `window.__psbxReviewHear && window.__psbxReviewHear(${on})`).catch(() => {}); });
   const load = (url: string, rect: ReviewRect, parked = false) => {
     stopEvents();
     pageStatus = undefined;
@@ -184,6 +221,7 @@ function nativeSurface(): ReviewSurface {
       if (attached && lifecycle.length < 200) lifecycle.push(recordingEventOf(event));
       // After navigation or reload the laser pointer inside the product page is gone: reinstall it if it is on
       if (laserOn && (event.kind === 'navigation' || event.kind === 'terminated')) window.setTimeout(applyLaser, 300);
+      if (event.kind === 'navigation' || event.kind === 'terminated') mic.gone();
       const seen = pageStatus ? { ...event, pageStatus } : event;
       // After a reload it is a new page; wait for it to report on its own
       if (event.kind === 'terminated') pageStatus = undefined;
@@ -272,6 +310,8 @@ function nativeSurface(): ReviewSurface {
       return () => { laserListeners.delete(listener); };
     },
     laser: (on) => { laserOn = on; applyLaser(); },
+    watchMic: mic.watch,
+    hear: mic.hear,
   };
 }
 
@@ -285,6 +325,13 @@ export function boxOrigins(box: BoxSummary): string[] {
 // If the product page has not said hello this long after loading, treat it as absent (refuses embedding, went to an
 // external sign-in page, or an old box without review.js).
 const PAGE_HELLO_MS = 10_000;
+// How long after leaving "use it" the product page closes: after replay stops, the page still sends its last batch.
+const LAST_BATCH_MS = 400;
+
+// The permissions the product page's iframe gets. Camera and location never: permissions this page already has must not be borrowed by the product's code.
+// The microphone only for the copy the person is using, and only for the origin it opened (like the app's native product page): another origin gets none.
+const frameAllow = (url: string, inUse: boolean) =>
+  `clipboard-write; fullscreen${inUse ? `; microphone ${new URL(url).origin}` : ''}`;
 
 function frameSurface(box: BoxSummary): ReviewSurface {
   const allowed = new Set(boxOrigins(box));
@@ -295,6 +342,8 @@ function frameSurface(box: BoxSummary): ReviewSurface {
   let frame: HTMLIFrameElement | null = null;
   let openedUrl = '';
   let detach = () => {};
+  // The copy that left "use it" and waits for its last batch
+  let leaving: number | undefined;
   let pageOrigin = '';
   let replayOn = false;
   // Laser pointer: only available when the product page's review-capture.js says in its hello that it can (features
@@ -349,7 +398,7 @@ function frameSurface(box: BoxSummary): ReviewSurface {
     if (event.origin !== pageOrigin) return;
     if (data.type === 'events') {
       for (const item of Array.isArray(data.events) ? data.events : []) {
-        if (isPageStatus(item)) continue;
+        if (isPageStatus(item)) { mic.seen(item); continue; }
         if (pageEvents.length >= 4000) pageEvents.shift();
         pageEvents.push(item);
       }
@@ -364,6 +413,12 @@ function frameSurface(box: BoxSummary): ReviewSurface {
       if (data.image instanceof Blob && data.image.size) waiter.resolve(data.image);
       else waiter.reject(new Error(data.error || 'Screenshot failed'));
     }
+  };
+  const mic = productMic((on) => post({ psbx: 'review-app', type: 'hear', on }));
+  const stopReplay = () => {
+    if (!replayOn) return;
+    post({ psbx: 'review-app', type: 'replay', on: false });
+    replayOn = false;
   };
   // The product page renders the part currently visible as an image; a complex page can take seconds, and if it does
   // not arrive in time it counts as failed so the person can report in text instead.
@@ -400,7 +455,7 @@ function frameSurface(box: BoxSummary): ReviewSurface {
     host.toggleAttribute('inert', !rect);
     if (rect) host.removeAttribute('aria-hidden'); else host.setAttribute('aria-hidden', 'true');
   };
-  const load = (url: string) => {
+  const load = (url: string, inUse: boolean) => {
     window.addEventListener('message', onMessage);
     const layer = document.createElement('div');
     layer.setAttribute('data-testid', 'review-product-layer');
@@ -410,11 +465,9 @@ function frameSurface(box: BoxSummary): ReviewSurface {
     // On older box images (reviewBar), /_sbx/review.js only recognizes the URL fragment; otherwise the product URL is
     // opened as is and connected by the hello
     element.src = box.reviewBar ? reviewFrameUrl(url, window.location.origin) : url;
-    // Microphone, camera and location are not passed through: permissions the ParallelPreview page already has must not
-    // be borrowed by the product's code.
+    element.allow = frameAllow(url, inUse);
     // No allow-top-navigation: the product's target=_top links or anti-framing code cannot replace this page (replacing
     // it would cut the recording).
-    element.allow = 'clipboard-write; fullscreen';
     element.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock allow-presentation allow-storage-access-by-user-activation');
     element.setAttribute('data-testid', 'review-product-frame');
     element.style.cssText = 'position:absolute;inset:0;display:block;width:100%;height:100%;border:0;background:' + PAPER_WHITE + ';';
@@ -425,6 +478,7 @@ function frameSurface(box: BoxSummary): ReviewSurface {
       finishLoad();
       // Until the new page says hello we do not know whether it supports the laser pointer
       setLaserReady(false);
+      mic.gone();
       window.clearTimeout(missingTimer);
       missingTimer = window.setTimeout(() => setMissing(true), PAGE_HELLO_MS);
       greet(element.contentWindow);
@@ -435,8 +489,10 @@ function frameSurface(box: BoxSummary): ReviewSurface {
     frame = element;
     openedUrl = url;
   };
-  const remove = () => {
+  // Closes the product page. The activity log already received stays until the recording wraps up and takes it.
+  const closeFrame = () => {
     detach(); detach = () => {};
+    window.clearTimeout(leaving);
     window.clearTimeout(missingTimer);
     window.removeEventListener('message', onMessage);
     shots.forEach((waiter) => waiter.reject(new Error('Review closed')));
@@ -450,22 +506,27 @@ function frameSurface(box: BoxSummary): ReviewSurface {
     replayOn = false;
     laserOn = false;
     setLaserReady(false);
-    pageEvents.length = 0;
-    replayEvents.length = 0;
+    mic.gone();
     setMissing(false);
   };
+  const forgetEvents = () => { pageEvents.length = 0; replayEvents.length = 0; };
 
   return {
     preload: (url) => {
       if (frame) return loaded;
-      load(url);
+      load(url, false);
       place(null);
       return loaded;
     },
     preloaded: (url) => !!frame && openedUrl === url,
     open: async (stage, url) => {
-      if (!frame || openedUrl !== url) { remove(); load(url); }
-      detach();
+      // Came in before the preloaded copy finished loading: whoever queues the next page (reviewWarm) waits for the copy swapped in instead
+      const waiting = finishLoad;
+      finishLoad = () => {};
+      closeFrame();
+      load(url, true);
+      const opened = finishLoad;
+      finishLoad = () => { opened(); waiting(); };
       if (host) host.style.zIndex = String(stageLayerZ(stage));
       const update = () => {
         const rect = stage.getBoundingClientRect();
@@ -482,21 +543,18 @@ function frameSurface(box: BoxSummary): ReviewSurface {
       };
       update();
       rememberStageSize(stage);
-      if (host) host.style.visibility = '';
-      // The time spent hidden does not count: the activity log and replay start when the person comes in.
-      pageEvents.length = 0;
-      replayEvents.length = 0;
+      // The time spent hidden does not count: the activity log and replay start when the person comes in (replay starts
+      // when this page says hello).
+      forgetEvents();
       replayOn = replayWanted;
-      if (replayOn) post({ psbx: 'review-app', type: 'replay', on: true });
     },
     park: () => {
+      if (!frame) return;
       detach(); detach = () => {};
-      if (laserOn) { laserOn = false; post({ psbx: 'review-app', type: 'laser', on: false }); }
-      if (replayOn) {
-        post({ psbx: 'review-app', type: 'replay', on: false });
-        replayOn = false;
-      }
+      stopReplay();
       place(null);
+      window.clearTimeout(leaving);
+      leaving = window.setTimeout(closeFrame, LAST_BATCH_MS);
     },
     source: () => ({
       audioOnly: true,
@@ -504,13 +562,9 @@ function frameSurface(box: BoxSummary): ReviewSurface {
       events: async () => pageEvents.splice(0),
       ...(replayWanted ? { replay: async () => replayEvents.splice(0) } : {}),
     }),
-    beforeStop: () => {
-      if (!replayOn) return;
-      post({ psbx: 'review-app', type: 'replay', on: false });
-      replayOn = false;
-    },
+    beforeStop: stopReplay,
     visible: async (visible) => { if (host) host.style.visibility = visible ? '' : 'hidden'; },
-    close: async () => { remove(); },
+    close: async () => { closeFrame(); forgetEvents(); },
     watchPage: (listener) => {
       listeners.add(listener);
       listener(missing);
@@ -522,5 +576,7 @@ function frameSurface(box: BoxSummary): ReviewSurface {
       return () => { laserListeners.delete(listener); };
     },
     laser: (on) => { laserOn = on; post({ psbx: 'review-app', type: 'laser', on }); },
+    watchMic: mic.watch,
+    hear: mic.hear,
   };
 }

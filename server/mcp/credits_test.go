@@ -51,6 +51,12 @@ func TestCreditsLineSaysWorkIsKeptWhenThereAreNone(t *testing.T) {
 	if !strings.Contains(line, "frozen") || !strings.Contains(line, "/work") {
 		t.Fatalf("at zero, must say the box is frozen and /work is kept, got %q", line)
 	}
+	// How long an archive is kept is said as it really is (boxes.ColdRetention), the same for both kinds of account
+	for _, l := range []string{line, directCreditsLine(0, 60, true, "HOWTO")} {
+		if !strings.Contains(l, "(kept "+durationText(boxes.ColdRetention)+";") {
+			t.Fatalf("should say how long the archive is kept, got %q", l)
+		}
+	}
 	// After credits are added, the next call on the box thaws it; no new box is started.
 	if strings.Contains(line, "sandbox_start") || !strings.Contains(line, "24 hours") {
 		t.Fatalf("must say it is reclaimed after 24 hours and the next call after adding credits thaws it, got %q", line)

@@ -1,3 +1,4 @@
+import { sentSpeech } from './reviewTalk';
 import { request } from '../api/client';
 import type { RewardKind } from '../api/types';
 import { finishSentReportDraft, readReportDraft } from '../shell';
@@ -45,8 +46,7 @@ export async function sendReport(token: string, target: ReportTarget, key: strin
   form.append('report', JSON.stringify({ ...draft, reviewId: targetReviewId, device: { userAgent: navigator.userAgent },
     ...(sendsAsGuest(token) ? { from: guestFrom() } : {}),
     notes: draft.notes.map((note) => ({ ...note, image: file(note.image), audio: file(note.audio) })),
-    // A transcript segment emptied while editing stays in the draft as a position marker and is not sent
-    recordings: draft.recordings.map((recording) => ({ ...recording, transcript: recording.transcript.filter((segment) => segment.text), video: file(recording.video), audio: file(recording.audio), replay: file(recording.replay) })),
+    recordings: draft.recordings.map((recording) => ({ ...recording, ...sentSpeech(recording), video: file(recording.video), audio: file(recording.audio), replay: file(recording.replay) })),
   }));
   // Came in through a handover link while this device is signed in: send that too, and if control verifies it the
   // report is recorded under that account

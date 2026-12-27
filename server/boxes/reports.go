@@ -470,7 +470,7 @@ func (s *Service) commitReport(ctx context.Context, t reportTarget, report *Huma
 		}
 	}
 	if t.box != nil && t.publishID == "" && report.ReviewID != "" {
-		result, err := tx.ExecContext(ctx, `UPDATE reviews SET status='done', closed_at=now() WHERE id=$1 AND box_id=$2 AND tenant_id=$3 AND status='waiting'`, report.ReviewID, t.box.ID, t.tenantID)
+		result, err := tx.ExecContext(ctx, personClosesReviewSQL+` WHERE id=$1 AND box_id=$2 AND tenant_id=$3 AND status='waiting'`, report.ReviewID, t.box.ID, t.tenantID)
 		if err != nil {
 			return "", false, "", err
 		}

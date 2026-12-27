@@ -4,6 +4,7 @@ import { BoxPageBar } from '../components/boxes/BoxPageBar';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../host/ui/dropdown-menu';
 import { DesignUnitView } from '../components/boxes/DesignUnitView';
 import { DesignMissing } from '../components/boxes/DesignMissing';
+import { DesignScreen } from '../components/boxes/DesignScreen';
 import { useAuthStore } from '../stores/authStore';
 import { useDesign } from '../lib/useDesigns';
 import { useDesignDelete } from '../lib/designLocal';
@@ -14,7 +15,8 @@ import type { Design } from '../api/types';
 
 // DesignPage: a design's own page (/design/<dsg_…>), opened from home. A design belongs to the account and the AI conversation that drew it, not to a box.
 //   Title bar  same as the box page (BoxPageBar): the topic, a small "Draft · Not final" line below it, and back to the list; wide windows put the canvas's version,
-//              view and tools in the middle. On the right the final button and "⋯": the linked box (opens that box page on this design; not tappable once the box stopped)
+//              view and tools in the middle. On a phone it is one line with the topic and version, tapped for what changed, the versions, all screens and final.
+//              On the right the final button (wide windows) and "⋯": the linked box (opens that box page on this design; not tappable once the box stopped)
 //              and "Delete this design" (confirms, deletes every version, returns to the list).
 //   Content    the draft canvas fills the page (DesignUnitView).
 //   Anyone with the link can view and give feedback: other signed-in accounts circle, talk and type too, recorded under their account, and only see what they sent;
@@ -42,12 +44,12 @@ export function DesignPage({ designId }: { designId: string }) {
       <DropdownMenuItem variant="destructive" className={menuItem} disabled={deleting} onSelect={() => void remove()} data-testid="design-delete">{t('designDeleteAction')}</DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>;
-  const bar = (controls: ReactNode, final: ReactNode, state: string) => <BoxPageBar title={latest?.topic || ''} status={latest ? [t('boxUnit_draft'), state].filter(Boolean).join(' · ') : ''} onBack={() => navigate('/')}
+  const bar = (controls: ReactNode, final: ReactNode, state: string, heading?: ReactNode) => <BoxPageBar heading={heading} title={latest?.topic || ''} status={latest ? [t('boxUnit_draft'), state].filter(Boolean).join(' · ') : ''} onBack={() => navigate('/')}
     actions={<>{controls}{final}{more}</>} />;
-  return <div className="flex h-full flex-col bg-background" data-testid="design-page" data-design-id={designId}>
+  return <DesignScreen className="h-full" data-testid="design-page" data-design-id={designId}>
     {missing && !designs ? <>{bar(null, null, '')}<DesignMissing /></>
     : <DesignUnitView key={designId} token={token} owner={session.user.tenantId} designs={designs} failed={failed} onRetry={() => void reload()}
-      topic={latest?.topic || ''} onTopicChange={() => {}} manage={owner} bar={({ controls, final, state }) => bar(controls, final, state)}
+      topic={latest?.topic || ''} onTopicChange={() => {}} manage={owner} bar={({ controls, heading, final, state }) => bar(controls, final, state, heading)}
       banner={deleteFailed && <p role="alert" className="shrink-0 px-4 py-2 text-sm text-destructive" data-testid="design-delete-error">{t('designDeleteFailed')}</p>} />}
-  </div>;
+  </DesignScreen>;
 }

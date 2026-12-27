@@ -772,7 +772,7 @@ func TestIdleRulesFollowTheConfiguredPolicy(t *testing.T) {
 	for _, want := range []string{
 		"An idle box is frozen after 10 minutes without a call, with /work kept; the next call thaws it.",
 		"A frozen box unused 24 hours is archived: its disk is kept 7 days after that, and any call or page load restores it.",
-		"idleTimeoutMin sets your own limit: after that many minutes without a call the box is archived, frozen or not (at most 10080, 7 days).",
+		"idleTimeoutMin (max 10080) archives a box that many minutes after its last call, frozen or not; a value under 10 minutes deletes it instead.",
 		"sandbox_status and sandbox_list give stopsAt and restorableUntil.",
 		`(sandbox_status placement "ec2") cannot be frozen and is stopped for good after 1 hour idle unless idleTimeoutMin says otherwise.`,
 		"An attached phone freezes with its box (an iPhone wakes when psbx-ios or the box's screen next needs it); while frozen it holds no device slot and is not billed.",
@@ -817,7 +817,7 @@ func TestIdleRulesFollowTheConfiguredPolicy(t *testing.T) {
 		t.Fatalf("with the review rule off sandbox_review keeps the old wording: %s", d)
 	}
 	off := idleRules(boxes.IdlePolicy{FreezeAfter: 10 * time.Minute, Dedicated: true})
-	if strings.Contains(off, "A frozen box is stopped for good") || strings.Contains(off, "dedicated") || strings.Contains(off, "released after") || strings.Contains(off, "background") || strings.Contains(off, "URLs") || !strings.Contains(off, "idleTimeoutMin sets your own limit") {
+	if strings.Contains(off, "A frozen box is stopped for good") || strings.Contains(off, "dedicated") || strings.Contains(off, "released after") || strings.Contains(off, "background") || strings.Contains(off, "URLs") || !strings.Contains(off, "idleTimeoutMin (max 10080) archives a box") {
 		t.Fatalf("rules that are off must not be described:\n%s", off)
 	}
 }
@@ -1065,7 +1065,7 @@ func TestInstructionsLeadWithWhatPeopleCanOpen(t *testing.T) {
 // Finished boxes must be wrapped up: initialize instructions ask the agent to hand over or stop, and tell an agent taking over to
 // check sandbox_status first.
 func TestInstructionsAskAgentsToFinishTheirBoxes(t *testing.T) {
-	for _, want := range []string{"goal", "sandbox_review", "sandbox_stop", "AI stopped", "sandbox_status", "steps[]", "thisConversation", "sandbox_feedback"} {
+	for _, want := range []string{"goal", "sandbox_review", "sandbox_stop", "lists only what waits for them", "sandbox_status", "steps[]", "thisConversation", "sandbox_feedback"} {
 		if !strings.Contains(serverInstructions, want) {
 			t.Errorf("instructions should mention %s", want)
 		}

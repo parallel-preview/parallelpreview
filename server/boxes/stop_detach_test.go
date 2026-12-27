@@ -72,7 +72,7 @@ func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 	if ok, err := h.store.BeginFreeze(ctx, freezing.ID, time.Time{}, time.Minute); err != nil || !ok {
 		t.Fatalf("begin freeze: %v %v", ok, err)
 	}
-	r.checkMicroVM(ctx, []*Box{stale(freezing)})
+	r.checkMicroVM(ctx, []*Box{stale(freezing)}, time.Now())
 	if got, _ := h.store.Get(ctx, freezing.ID); got.Status != StatusReady {
 		t.Fatalf("a box being frozen must not be interrupted: %s %q", got.Status, got.StatusReason)
 	}
@@ -85,7 +85,7 @@ func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 	if err := h.svc.Freeze(ctx, frozen); err != nil {
 		t.Fatal(err)
 	}
-	r.checkMicroVM(ctx, []*Box{listed})
+	r.checkMicroVM(ctx, []*Box{listed}, time.Now())
 	if got, _ := h.store.Get(ctx, frozen.ID); got.Status != StatusFrozen {
 		t.Fatalf("a box frozen after the list was read must stay frozen: %s %q", got.Status, got.StatusReason)
 	}
@@ -93,7 +93,7 @@ func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 	if err := h.store.EndFreeze(ctx, freezing.ID); err != nil {
 		t.Fatal(err)
 	}
-	r.checkMicroVM(ctx, []*Box{stale(freezing)})
+	r.checkMicroVM(ctx, []*Box{stale(freezing)}, time.Now())
 	if got, _ := h.store.Get(ctx, freezing.ID); got.Status != StatusInterrupted || got.StatusReason != "boxd unreachable for "+heartbeatDeadline.String() {
 		t.Fatalf("no freeze and still unreachable: interrupted, got %s %q", got.Status, got.StatusReason)
 	}
@@ -126,7 +126,7 @@ func TestReaperArchivesABoxThatStopsAnsweringAgainstPostgres(t *testing.T) {
 	listed.BoxdPort = closedPort
 
 	r := NewReaper(h.svc)
-	r.checkMicroVM(ctx, []*Box{listed})
+	r.checkMicroVM(ctx, []*Box{listed}, time.Now())
 	got, _ := h.store.Get(ctx, b.ID)
 	if got.Status != StatusFrozen || got.StopRequestedAt == nil {
 		t.Fatalf("a box whose VM is still on its host is frozen to archive, not interrupted: %s %q stopRequestedAt=%v", got.Status, got.StatusReason, got.StopRequestedAt)

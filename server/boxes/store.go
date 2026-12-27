@@ -649,13 +649,13 @@ func (s *Store) BeginUse(ctx context.Context, id string, touch bool) (bool, erro
 	return n == 1, err
 }
 
-// Heartbeat only bumps updated_at, used as the heartbeat time.
+// Heartbeat only bumps updated_at, used as the heartbeat time. Not for a stopping box: updated_at stays at the moment the stop began, which the reaper uses to see how long it has been stopping (stopDeadline).
 func (s *Store) Heartbeat(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET updated_at = now() WHERE id = $1`, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET updated_at = now() WHERE id = $1 AND status <> 'stopping'`, id)
 	return err
 }
 
-// HeartbeatBoxd is boxd's own heartbeat: bumps updated_at and records the version and features it reports
+// HeartbeatBoxd is boxd's own heartbeat: bumps updated_at (not for a stopping box, as Heartbeat) and records the version and features it reports
 // (boxes that checked in before a control upgrade get them on the next beat; a boxd restart on a new version updates them too).
 // screenStillSec is how many seconds the virtual screen has been unchanged; nil means boxd did not report (old version, no screen), and screen_changed_at is set to NULL = unknown.
 func (s *Store) HeartbeatBoxd(ctx context.Context, id, boxdVersion string, features []string, screenInUse bool, screenStillSec *int) error {
@@ -664,7 +664,7 @@ func (s *Store) HeartbeatBoxd(ctx context.Context, id, boxdVersion string, featu
 		changed = sql.NullInt64{Int64: int64(max(*screenStillSec, 0)), Valid: true}
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET updated_at = now(), boxd_version = $2, boxd_features = $3, screen_in_use = $4,
-		screen_changed_at = now() - $5::bigint * interval '1 second' WHERE id = $1`,
+		screen_changed_at = now() - $5::bigint * interval '1 second' WHERE id = $1 AND status <> 'stopping'`,
 		id, boxdVersion, pq.Array(nonNil(features)), screenInUse, changed)
 	return err
 }
@@ -730,8 +730,9 @@ func (s *Store) WakeState(ctx context.Context, id string) (status string, thawin
 // Touch bumps last_used_at; if the context carries an agent id (X-Psbx-Agent) it also records which agent touched it;
 // without one (app, old adapter) the existing value is kept, so an agent taking over owns the box as soon as it touches it.
 // A woken-ahead box (wake_ahead.go) has been used: that period ends and reclaim counts from this use (woken_ahead_at, woken_ahead_until, kept_frozen_at cleared).
+// Not updated_at for a stopping box (as Heartbeat): calls running from before the stop finish only now.
 func (s *Store) Touch(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET last_used_at = now(), updated_at = now(),
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET last_used_at = now(), updated_at = CASE WHEN status = 'stopping' THEN updated_at ELSE now() END,
 		agent_id = CASE WHEN $2 = '' THEN agent_id ELSE $2 END, woken_ahead_at = NULL, woken_ahead_until = NULL, kept_frozen_at = NULL WHERE id = $1`, id, AgentIDFrom(ctx))
 	return err
 }
@@ -1203,6 +1204,9 @@ type Principal struct {
 	// System: a member token signed by the hosted worker for system work on the member's behalf (with employee: false; tokens from the person's own sign-in lack this field).
 	// Boxes opened with it are always free (the worker's browserPurposes); the person's own direct use is charged once charging starts (credits.DirectCharge).
 	System bool
+	// FixedIP: this request may assign the account the fixed IP its plan includes (POST /v1/egress-ips). Only a token the operator's backend signs after checking
+	// the member's plan (fixedIp) is; any other, the person's own sign-in and API key included, can only use one the account already has.
+	FixedIP bool
 }
 
 // TenantLanguage is the account's chosen language (one of lang.Supported); empty means not chosen yet.
@@ -1647,15 +1651,21 @@ func (s *Store) ListWaitingReviews(ctx context.Context, tenantID string) ([]*Rev
 	return scanReviews(s.db.QueryContext(ctx, `SELECT `+reviewCols+` FROM reviews WHERE tenant_id = $1 AND status = 'waiting' ORDER BY created_at DESC`, tenantID))
 }
 
-// FinishReview is the person pressing "done checking": closes the waiting review (an empty reviewID means the box's waiting one) and records the pass report (passReport) in the same transaction,
-// which goes back to the review's conversation like feedback. Returns ErrNotFound if nothing is waiting.
+// personClosesReviewSQL is how reviews change after a person used a hand-over (pressed "done checking", sent feedback); both paths share it: the review closes.
+// A resident box (boxes.resident) is a demo for one person after another, so its review keeps waiting for the next person.
+const personClosesReviewSQL = `UPDATE reviews SET
+	status = CASE WHEN (SELECT resident FROM boxes WHERE id = reviews.box_id) THEN 'waiting' ELSE 'done' END,
+	closed_at = CASE WHEN (SELECT resident FROM boxes WHERE id = reviews.box_id) THEN NULL ELSE now() END`
+
+// FinishReview is the person pressing "done checking": closes the waiting review (an empty reviewID means the box's waiting one; personClosesReviewSQL) and records the
+// pass report (passReport) in the same transaction, which goes back to the review's conversation like feedback. Returns ErrNotFound if nothing is waiting.
 func (s *Store) FinishReview(ctx context.Context, b *Box, reviewID, language string, from *ReportSender) (*Review, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	r, err := scanReview(tx.QueryRowContext(ctx, `UPDATE reviews SET status = 'done', closed_at = now()
+	r, err := scanReview(tx.QueryRowContext(ctx, personClosesReviewSQL+`
 		WHERE box_id = $1 AND status = 'waiting' AND ($2='' OR id=$2) RETURNING `+reviewCols, b.ID, reviewID))
 	if err != nil {
 		return nil, err

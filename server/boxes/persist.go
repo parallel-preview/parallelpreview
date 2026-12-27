@@ -26,13 +26,11 @@ import (
 // persistRestoreScript and persistSaveScript), without going through control.
 //
 //   - Attach: restored at claim time (before the state turns ready); a folder is attached to one box at a time and can be
-//     attached elsewhere only after that box ends. When boxd restarts and the box is claimed again, folders already attached
-//     to this box are not restored again (the copy in the box is newer).
-//   - Save: on sandbox_stop and before freezing (if changed, programs holding files in the folder are first allowed to exit
-//     cleanly), and on POST /v1/boxes/{id}/persist/{name}/save (as is; programs still writing files should be closed first).
-//     If no file name, size or modification time in the folder changed, nothing is uploaded and no program is stopped.
-//   - A frozen box reclaimed by the idle rule, or interrupted (machine lost): it cannot be saved; the last saved copy remains
-//     (a box is always saved before freezing).
+//     attached elsewhere only after that box ends. When boxd restarts and the box is claimed again, folders already attached to this box are not restored again (the copy in the box is newer).
+//   - Save: on sandbox_stop and before freezing (if changed, programs holding files in the folder are first allowed to exit cleanly), and on POST /v1/boxes/{id}/persist/{name}/save (as is;
+//     programs still writing files should be closed first). If no file name, size or modification time in the folder changed, nothing is uploaded and no program is stopped.
+//   - A frozen box reclaimed by the idle rule (it was saved before freezing), interrupted (machine lost), not answering when stopped or frozen, or not done within persistStopLimit on stop:
+//     it cannot be saved; the last saved copy remains. Account deletion does not save: the folders are deleted with the account.
 //
 // Transfers go from the box to S3 in the same region: the host sends them by the normal route (boxes with a fixed egress
 // bypass the gateway too), so they are not counted as egress traffic; storage is billed as artifact_storage.
@@ -46,7 +44,13 @@ const (
 	persistMaxBytes int64 = 4 << 30
 	// persistTransferTimeout: the longest a folder restore or save may take (4 GiB takes a few minutes on a box's network).
 	persistTransferTimeout = 30 * time.Minute
+	// persistStopLimit: the longest saving persistent folders may take on stop. Whoever stops the box is waiting (the hosted cloud computer waits up to 4 minutes), and after saving boxd still
+	// has to shut down and the VM be reclaimed; it is also shorter than the reaper's stopDeadline, so the two never reclaim the same box at once.
+	persistStopLimit = 3*time.Minute + 30*time.Second
 )
+
+// persistAnswerTimeout: before saving folders on stop or freeze, how long to wait at most for the box to answer (canSavePersist; tests shorten it).
+var persistAnswerTimeout = 10 * time.Second
 
 var persistNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
@@ -79,6 +83,9 @@ func PersistKey(tenantID, name string) string {
 
 // persistInUse turns a *PersistInUseError into a human-readable 409.
 func persistInUse(e *PersistInUseError) error {
+	if e.Stopping {
+		return userErr(409, "persistent folder %q is attached to box %s, which is stopping; the folder is free once that box has stopped, usually within a few minutes: call this again then", e.Name, e.BoxID)
+	}
 	return userErr(409, "persistent folder %q is attached to box %s; a folder is attached to one box at a time: stop that box, or detach it there with DELETE /v1/boxes/%s/persist/%s", e.Name, e.BoxID, e.BoxID, e.Name)
 }
 
@@ -119,7 +126,7 @@ func resourceUserErr(e *boxResourceError) error {
 // attachBoxResources attaches the box's fixed egress and persistent folders at claim time (after boxd accepts its config,
 // before the state turns ready).
 func (s *Service) attachBoxResources(ctx context.Context, b *Box) error {
-	if err := s.applyEgress(ctx, b); err != nil {
+	if err := s.connectEgress(ctx, b); err != nil {
 		var ue *UserError
 		if errors.As(err, &ue) {
 			return &boxResourceError{fmt.Errorf("dedicated egress: %w", err)}
@@ -181,24 +188,86 @@ mv "$stage/new" "$dir"
 printf '{"bytes":%s}\n' "$(du -sb "$dir" | cut -f1)"
 `
 
-// persistSaveScript saves a folder inside the box: compute the manifest (if unchanged, upload nothing and stop no program);
-// if changed and quiesce is requested, first make programs holding files inside exit (SIGTERM, then SIGKILL if still alive
-// after 20 seconds) and recompute the manifest; pack as tar.gz, upload to the presigned URL, and print sha256, size and
-// manifest.
+// persistSaveScript saves a folder inside the box: compute the manifest (if unchanged, upload nothing and stop no program); if changed and quiesce is requested, first make
+// programs holding files inside exit and recompute the manifest; pack as tar.gz, upload to the presigned URL, and print sha256, size and manifest.
+// Chromium browsers are asked to close first, and the rest only after they are gone (SIGTERM, 20 seconds), then SIGKILL if still there. A browser gets SIGINT, sent to its main process only:
+// on Linux it takes SIGTERM as a logout and leaves without writing the last 30 seconds of cookies, so a sign-in just made is lost; the same happens when its children, or an xvfb-run or
+// timeout wrapped around it, get SIGTERM first. One that cannot close because it is asking the person something (leave during a download?) is given 35 seconds: cookies are written every 30 seconds,
+// so after one write they are in. The main process is found by walking up from the network process holding a Cookies file and from the zygote (there from the start): the first one whose command line has no --type=,
+// and only if it is the same executable (an app embedding Chromium is started by another program and gets SIGTERM like any program); with --single-process the main process holds Cookies itself,
+// and its command line must have Chromium's flags, otherwise it is another program reading that file. A browser whose profile is elsewhere and only works in this folder or keeps its cache here
+// is closed as a browser too. After the browsers are gone a wrapping script may start one again: look again before asking the rest, and a new one gets SIGINT as well;
+// with SIGTERM it sometimes takes the full 20 seconds to leave.
+// While a program is creating and deleting files, find returns 1 when an entry vanishes midway; those are gone anyway and do not count as a failure. A find without -printf also returns 1
+// with an empty list, which would then count as unchanged every time, so it is tried once at the start and fails the save if unsupported.
+// One save per folder at a time, a later one waits for the earlier: the packing tar holds the files open too, and a later save would take it for a program to stop.
+// A save cut off midway (timeout, the control stopping it gone) is killed as a whole process group, the trap does not run, and the half-packed file stays on the box's disk: it is cleared before the next save.
 const persistSaveScript = `set -euo pipefail
 dir="/persist/$PSBX_PERSIST_NAME"
 if [ ! -d "$dir" ]; then echo '{"missing":true}'; exit 0; fi
-manifest() { (cd "$dir" && find . -printf '%P\t%y\t%s\t%T@\t%m\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
+exec 9>"/persist/.save-$PSBX_PERSIST_NAME.lock"
+flock 9
+rm -rf "/persist/.save-$PSBX_PERSIST_NAME".??????
+find "$dir" -maxdepth 0 -printf ''
+manifest() { (cd "$dir" && { find . -printf '%P\t%y\t%s\t%T@\t%m\n' || true; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
+# processes holding (or working in) files that match these conditions
 holders() {
-  local p pid l t
-  for p in /proc/[0-9]*; do
-    pid=${p#/proc/}
-    [ "$pid" = "$$" ] && continue
-    for l in "$p/cwd" "$p"/fd/*; do
-      t=$(readlink "$l" 2>/dev/null) || continue
-      case "$t" in "$dir" | "$dir"/*) echo "$pid"; break ;; esac
-    done
+  { find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -type l ! -path "/proc/$$/*" \( "$@" \) -printf '%h\n' 2>/dev/null || true; } |
+    cut -d/ -f3 | sort -u
+}
+# a process's state (st) and parent (up), empty once it is gone; whether its command line has this argument
+look() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || true; s=${s##*) }; st=${s%% *}; s=${s#* }; up=${s%% *}; }
+has() { grep -qaF -- "$2" "/proc/$1/cmdline" 2>/dev/null; }
+# whether process $1 or one of its ancestors is in list $2 (spaces before, after and between), kept in p; empty when none is
+within() {
+  p=$1
+  while [ "${p:-0}" -gt 1 ]; do
+    case "$2" in *" $p "*) return 0 ;; esac
+    look "$p"; p=$up
   done
+  p=""
+}
+# programs with something in this folder: browsers are browser main processes (the value is the signal to send; each one only once, as a second SIGINT makes it leave without writing),
+# others are the rest. Main processes are found by walking up from anything holding a Cookies file and from zygotes; other programs read Cookies files too, so one holding it itself
+# counts only with browser flags
+declare -A browsers=()
+others=()
+look_around() {
+  local pid here mains=" "
+  here=$(holders -lname "$dir" -o -lname "$dir/*")
+  for pid in $(holders -lname '*/Cookies') $(grep -lasF -- --type=zygote /proc/[0-9]*/cmdline | cut -d/ -f3); do
+    p=$pid
+    while has "$p" --type=; do look "$p"; p=${up:-0}; done
+    [ "$p" != "$pid" ] || has "$p" --user-data-dir || has "$p" --single-process || continue
+    if [ "/proc/$p/exe" -ef "/proc/$pid/exe" ]; then mains="$mains$p "; fi
+  done
+  browsers=() others=()
+  for pid in $here; do
+    within "$pid" "$mains"
+    if [ -n "$p" ]; then browsers[$p]=INT; else others+=("$pid"); fi
+  done
+}
+# ask these processes to end: SIGINT for browsers, SIGTERM for the rest; wait at most $1 seconds, then SIGKILL
+ask() {
+  local halves=$(($1 * 2)) left pid i p; shift
+  for pid; do kill -"${browsers[$pid]:-TERM}" "$pid" 2>/dev/null || true; done
+  for ((i = 0; i < halves; i++)); do
+    left=" "
+    # processes that exited but were not reaped yet (zombies) count as gone
+    for pid; do look "$pid"; [ -n "$st" ] && [ "$st" != Z ] && left="$left$pid "; done
+    [ "$left" != " " ] || return 0
+    # when a page asks whether to leave (unsent text), the browser waits for an answer forever: ending its tab lets it go on closing
+    if [ "$i" = 10 ]; then
+      # shellcheck disable=SC2013
+      for pid in $(grep -lasF -- --type=renderer /proc/[0-9]*/cmdline | cut -d/ -f3); do
+        within "$pid" " ${!browsers[*]} "
+        [ -z "$p" ] || kill -TERM "$pid" 2>/dev/null || true
+      done
+    fi
+    sleep 0.5
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $left 2>/dev/null || true
 }
 m=$(manifest)
 if [ "${PSBX_PERSIST_IF_CHANGED:-}" = 1 ] && [ "$m" = "${PSBX_PERSIST_MANIFEST:-}" ]; then
@@ -206,24 +275,10 @@ if [ "${PSBX_PERSIST_IF_CHANGED:-}" = 1 ] && [ "$m" = "${PSBX_PERSIST_MANIFEST:-
   exit 0
 fi
 if [ "${PSBX_PERSIST_QUIESCE:-}" = 1 ]; then
-  pids=$(holders | sort -u | tr '\n' ' ')
-  if [ -n "$pids" ]; then
-    # shellcheck disable=SC2086
-    kill -TERM $pids 2>/dev/null || true
-    for _ in $(seq 1 40); do
-      left=""
-      # processes that exited but were not reaped yet (zombies) count as gone
-      for pid in $pids; do
-        st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1) || st=""
-        [ -n "$st" ] && [ "$st" != Z ] && left="$left $pid"
-      done
-      [ -z "$left" ] && break
-      sleep 0.5
-    done
-    # shellcheck disable=SC2086
-    [ -z "$left" ] || kill -KILL $left 2>/dev/null || true
-    m=$(manifest)
-  fi
+  look_around; ask 35 "${!browsers[@]}"
+  # a wrapping script may have started the browser again, so look again before asking the other programs
+  look_around; ask 20 "${others[@]}" "${!browsers[@]}"
+  m=$(manifest)
 fi
 stage=$(mktemp -d "/persist/.save-$PSBX_PERSIST_NAME.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -350,8 +405,50 @@ func (s *Service) savePersist(ctx context.Context, b *Box, name string, mode per
 	return s.store.GetPersist(ctx, b.TenantID, name)
 }
 
-// savePersistAll saves every folder attached to the box (on stop, before freezing); failures are only logged and do not block
-// stopping or freezing.
+// canSavePersist: before stopping or freezing, ask whether the box can save its folders now; a box with no folders attached needs no save. Someone is waiting, so a box that does not answer
+// is not waited on: at most persistAnswerTimeout, after which the folders keep their last saved copies.
+// A refused connection or an unknown box token is asked again every second: usually boxd just restarted, is back in two seconds, and its heartbeat after checking in has control claim it again.
+// A stopping box is no longer claimed, so this must be asked before turning stopping.
+// A box already shutting down cannot save: usually it is being stopped a second time (boxd reports when it shuts down and control reclaims it again), and the first stop saved;
+// one that hit idleTimeoutMin and that boxd shut down itself was saved by nobody, and the copy saved before its last freeze remains.
+func (s *Service) canSavePersist(ctx context.Context, b *Box) bool {
+	list, err := s.store.PersistOfBox(ctx, b.ID)
+	if err != nil {
+		log.Printf("[persist] folders of %s: %v", b.ID, err)
+		return false
+	}
+	if len(list) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, persistAnswerTimeout)
+	defer cancel()
+	for {
+		h, err := s.boxd.Health(ctx, b, b.BoxToken)
+		switch {
+		case err != nil:
+		case h.State == "terminated" || h.State == "stopping":
+			log.Printf("[persist] box %s is already %s, its folders keep their last saved copies", b.ID, h.State)
+			return false
+		default:
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			log.Printf("[persist] box %s does not answer, its folders keep their last saved copies: %v", b.ID, err)
+			return false
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// savePersistBeforeStop saves every folder attached to the box on stop: programs holding files inside are first made to exit, at most persistStopLimit. Call it only after canSavePersist.
+func (s *Service) savePersistBeforeStop(ctx context.Context, b *Box) {
+	ctx, cancel := context.WithTimeout(ctx, persistStopLimit)
+	defer cancel()
+	s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
+}
+
+// savePersistAll saves every folder attached to the box (on stop, before freezing); failures are only logged and do not block stopping or freezing.
 func (s *Service) savePersistAll(ctx context.Context, b *Box, mode persistSaveMode) {
 	list, err := s.store.PersistOfBox(ctx, b.ID)
 	if err != nil {
@@ -386,8 +483,8 @@ func (s *Service) persistView(ctx context.Context, f *PersistFolder) PersistView
 	if f.SavedAt != nil {
 		v.SavedAt = f.SavedAt.UTC().Format(time.RFC3339)
 	}
-	if id, err := activeBoxOf(ctx, s.store.db, f.BoxID); err == nil {
-		v.BoxID = id
+	if held, err := persistHeldBy(ctx, s.store.db, f); err == nil && held != nil {
+		v.BoxID = held.BoxID
 	}
 	return v
 }

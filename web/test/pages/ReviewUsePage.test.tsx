@@ -20,11 +20,14 @@ const h = vi.hoisted(() => {
     visible: vi.fn(async (visible: boolean) => { state.hidden = !visible; }),
     watchLaser: vi.fn((listener: (available: boolean) => void) => { listener(true); return () => {}; }),
     laser: vi.fn(),
+    // state.mic(time) is the product starting to listen on the microphone, 0 is stopped
+    watchMic: vi.fn((listener: (since: number) => void) => { state.mic = listener; listener(0); return () => {}; }),
+    hear: vi.fn(),
     // Only for the browser iframe product page: state.page(true) means the product page never said hello (an external site that refuses embedding)
     watchPage: vi.fn((listener: (missing: boolean) => void) => { state.page = listener; listener(false); return () => {}; }),
   };
-  const state = { hidden: false, page: (_missing: boolean) => {} };
-  return { recorders, surface, state, release: vi.fn(), navigate: vi.fn(), updateDraft: vi.fn(async (_key: string, _change: (draft: unknown) => unknown) => {}), join: vi.fn(async (_key: string, _ids: string[]) => true), app: undefined as undefined | ((state: { isActive: boolean }) => void), target: { kind: 'web', url: 'https://box.example/' } as { kind: 'web' | 'screen'; url?: string } };
+  const state = { hidden: false, page: (_missing: boolean) => {}, mic: (_since: number) => {}, source: {} as { events?: () => Promise<unknown[]> } };
+  return { recorders, surface, state, split: vi.fn(), release: vi.fn(), navigate: vi.fn(), updateDraft: vi.fn(async (_key: string, _change: (draft: unknown) => unknown) => {}), join: vi.fn(async (_key: string, _ids: string[]) => true), app: undefined as undefined | ((state: { isActive: boolean }) => void), target: { kind: 'web', url: 'https://box.example/' } as { kind: 'web' | 'screen'; url?: string } };
 });
 
 // The SDK (host) initializes the platform's i18n on load and needs react-i18next's other exports: replace only useTranslation
@@ -42,9 +45,10 @@ vi.mock('../../src/lib/reviewTarget', () => ({ reviewTarget: () => h.target }));
 // configured again in beforeEach with these mocks in place)
 vi.mock('../../../packages/review/src/reviewRecording', () => ({
   recordingTime: (ms: number) => `${ms}ms`,
-  startReviewRecording: vi.fn(async () => {
+  startReviewRecording: vi.fn(async (source: { events?: () => Promise<unknown[]> }) => {
+    h.state.source = source;
     if (h.state.hidden) throw new Error('Review view is hidden');
-    const recorder = { id: `rec${h.recorders.length + 1}`, stop: vi.fn(async () => {}), elapsed: () => 23, snapshot: async () => new Blob(), audioAvailable: true, audioOnly: false, beginDictation: vi.fn() };
+    const recorder = { id: `rec${h.recorders.length + 1}`, stop: vi.fn(async () => {}), elapsed: () => 23, snapshot: async () => new Blob(), audioAvailable: true, audioOnly: false, beginDictation: vi.fn(() => ({ cancel: h.split, finish: vi.fn() })) };
     h.recorders.push(recorder);
     return recorder;
   }),
@@ -223,6 +227,67 @@ describe('review use page in the mobile app', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(button('reviewFinishRecording').disabled).toBe(false);
     expect(button('reviewDiscardRecording').disabled).toBe(false);
+  });
+
+  it('asks who the person is talking to once the product listens, and only gives AI what is meant for it', async () => {
+    const { ReviewUsePage } = await import('../../src/pages/ReviewUsePage');
+    const box = { id: 'bx1', review: { id: 'rv1' } } as unknown as BoxSummary;
+    await act(async () => root.render(createElement(ReviewUsePage, { box, token: 'tok' })));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const option = (to: string) => container.querySelector<HTMLButtonElement>(`[data-testid="review-talk-${to}"]`)!;
+    const chosen = () => ['product', 'ai'].filter((to) => option(to).getAttribute('data-state') === 'on');
+    const said = async () => (await h.state.source.events!()) as { kind: string; to: string; at: number }[];
+    // The product has no microphone open: as usual, no choice
+    expect(option('product')).toBeNull();
+    expect(await said()).toEqual([]);
+
+    await act(async () => { h.state.mic(5_000); });
+    expect(chosen()).toEqual(['product']);
+    expect(await said()).toEqual([{ kind: 'talk', to: 'product', at: 5_000 }]);
+    expect(h.split).toHaveBeenCalledTimes(1);
+
+    await act(async () => { option('ai').click(); });
+    expect(chosen()).toEqual(['ai']);
+    expect(h.surface.hear).toHaveBeenLastCalledWith(false);
+    expect((await said()).map((event) => event.to)).toEqual(['ai']);
+    // Pressing the same one again never leaves both unpicked
+    await act(async () => { option('ai').click(); });
+    expect(chosen()).toEqual(['ai']);
+    await act(async () => { option('product').click(); });
+    expect(h.surface.hear).toHaveBeenLastCalledWith(true);
+
+    // With the laser pointer on, speech is about a change; pressing "Talk to the product" puts the laser pointer away
+    const laser = () => container.querySelector<HTMLButtonElement>('[data-testid="review-laser"]')!;
+    await act(async () => { laser().click(); });
+    expect(chosen()).toEqual(['ai']);
+    expect(h.surface.hear).toHaveBeenLastCalledWith(false);
+    await act(async () => { option('product').click(); });
+    expect(h.surface.laser).toHaveBeenLastCalledWith(false);
+    expect(chosen()).toEqual(['product']);
+
+    // Same while circling a screenshot; closing it goes back to what was picked
+    await act(async () => { button('reviewScreenshot').click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(chosen()).toEqual(['ai']);
+    await act(async () => { button('close-report').click(); });
+    expect(chosen()).toEqual(['product']);
+
+    // The product stops: the choice stays (the area doesn't jump), and only telling the AI remains
+    await act(async () => { h.state.mic(0); });
+    expect(chosen()).toEqual(['ai']);
+    expect(option('product').disabled).toBe(true);
+    await act(async () => { h.state.mic(9_000); });
+    expect(chosen()).toEqual(['product']);
+
+    // Coming back from the background is a new piece: it starts with who is being talked to now
+    await said();
+    await act(async () => { h.app?.({ isActive: false }); });
+    await visibility('hidden');
+    await visibility('visible');
+    await act(async () => { h.app?.({ isActive: true }); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(h.recorders).toHaveLength(2);
+    expect((await said()).map((event) => event.to)).toEqual(['product']);
   });
 
   it('the highlighter switches drawing on in the product page and off again, separate from the screenshot', async () => {

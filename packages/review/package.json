@@ -1,6 +1,6 @@
 {
   "name": "@parallelpreview/review",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Use a version and say what is wrong: recording bar, circling on screenshots, laser pointer and report drafts.",
   "license": "AGPL-3.0-only",
   "type": "module",

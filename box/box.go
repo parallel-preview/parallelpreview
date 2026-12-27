@@ -188,10 +188,12 @@ type Health struct {
 //	tester-screens POST /screens, POST /screens/{id}, DELETE /screens/{id}: a phone-sized headless browser each for
 //	               the AI tester and review stand-ins, one action per step, returning a screenshot and numbered
 //	               clickable elements (testerscreen.go). control dispatches AI testers only when this is listed.
+//	tester-mic     the browser above has a microphone: a product that records hears a short voice clip on a loop.
+//	               control tells the AI about that clip only when this is listed.
 //	record-steps   during recording, psbx-mark in the box marks each self-test step; POST /shot/record start takes
 //	               note and stop returns steps (each step's position in the video and description, with that frame's
 //	               screenshot attached on upload, recsteps.go). control teaches the agent to mark steps only when this is listed.
-var Features = []string{"targetport", "addr-per-name", "scene-ports", "link", "endpoints", "take-over", "capture", "web-mark", "screen-orientation", "review-hello", "replay-render", "exec-strict", "exec-user", "device-state", "shot-wait", "shot-tab", "device-restart", "exec-id", "exec-tail", "exec-readonly", "proc-ready", "proc-owner", "input-press", "replay-render-api", "record-tab", "ios-park", "record-steps", "tester-screens"}
+var Features = []string{"targetport", "addr-per-name", "scene-ports", "link", "endpoints", "take-over", "capture", "web-mark", "screen-orientation", "review-hello", "replay-render", "exec-strict", "exec-user", "device-state", "shot-wait", "shot-tab", "device-restart", "exec-id", "exec-tail", "exec-readonly", "proc-ready", "proc-owner", "input-press", "replay-render-api", "record-tab", "ios-park", "record-steps", "tester-screens", "tester-mic"}
 
 type Box struct {
 	cfg      Config

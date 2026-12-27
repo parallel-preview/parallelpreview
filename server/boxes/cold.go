@@ -284,8 +284,8 @@ func (s *Service) archive(ctx context.Context, b *Box, reason string) error {
 // every entry point that meets an archived box comes here. Only one restore of a box runs at a time:
 // Store.ReviveCold lets just one call move it from terminated to claimed, and the others (on other control tasks
 // too) wait for it. It finishes even if the caller disconnects: stopping halfway would leave the box stuck in
-// claimed. It doesn't restore when credits run out (including staff boxes) or the pinned IP or a persistent folder
-// was taken by another box. The start event in the activity log is recorded only once the box is ready
+// claimed. It doesn't restore when credits run out (including staff boxes), a persistent folder was taken by another
+// box, or the fixed IP cannot be attached. The start event in the activity log is recorded only once the box is ready
 // (finishColdRestore): attempts that found no room or failed to boot and fell back to archived aren't starts
 // (while a person waits in the App it calls every 15 seconds, and PersonWaker calls on their behalf, each landing here).
 func (s *Service) restoreCold(ctx context.Context, b *Box) (*Box, error) {
@@ -302,13 +302,13 @@ func (s *Service) restoreCold(ctx context.Context, b *Box) (*Box, error) {
 	if !gate.Allowed {
 		return nil, userErr(402, "box %s is archived; restoring it starts it again. %s", b.ID, NoCreditsMessage(gate))
 	}
+	if err := s.checkPersistFree(ctx, b.TenantID, b.Persist); err != nil {
+		return nil, err
+	}
 	if b.Egress == EgressDedicated {
 		if err := s.preparePinnedEgress(ctx, b); err != nil {
 			return nil, err
 		}
-	}
-	if err := s.checkPersistFree(ctx, b.TenantID, b.Persist); err != nil {
-		return nil, err
 	}
 	won, err := s.store.ReviveCold(ctx, b.ID, coldRestoringReason)
 	if err != nil {
@@ -450,10 +450,8 @@ func (s *Service) finishColdRestore(ctx context.Context, b *Box, row PlacementRo
 			log.Printf("[boxes] box %s restored, but its persistent folder %q could not be attached: %v", b.ID, name, err)
 		}
 	}
-	if b.Egress == EgressDedicated {
-		if err := s.applyEgress(ctx, b); err != nil {
-			log.Printf("[egress] box %s after restore: %v (retried on its next call)", b.ID, err)
-		}
+	if err := s.connectEgress(ctx, b); err != nil {
+		log.Printf("[egress] box %s after restore: %v (retried on its next call)", b.ID, err)
 	}
 	if s.registryDue(b) {
 		if err := s.refreshRegistry(ctx, b); err != nil {

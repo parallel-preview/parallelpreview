@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// A guest on the public page (no ParallelPreview account): home reads no list and never sits on loading; it shows the empty list and the getting-started line.
-// Pressing copy shows the platform's sign-in wall first (once pasted to an AI it opens boxes and spends credits); closing it copies nothing.
+// A guest on the public page (no ParallelPreview account): home reads no list and never sits on loading; it shows two examples and the getting-started line.
+// The examples look like handovers, tagged "Example", with no buttons and nothing to open. Pressing copy shows the platform's sign-in wall first
+// (once pasted to an AI it opens boxes and spends credits); closing it copies nothing.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,14 +43,29 @@ async function render() {
 const q = (testId: string) => container.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
 const copyButton = () => q('boxes-start')!.querySelector<HTMLButtonElement>('button[aria-label="copy"]')!;
 
+const examples = () => [...container.querySelectorAll<HTMLElement>('[data-testid="boxes-examples"] [data-testid="box-item"]')];
+
 describe('home page for a public-page visitor', () => {
-  it('shows the empty list and the start prompt instead of loading forever, without asking the API', async () => {
+  it('shows two example hand-overs and the start prompt instead of loading forever, without asking the API', async () => {
     await render();
     expect(container.textContent).not.toContain('loading');
-    expect(q('boxes-empty')?.textContent).toContain('boxesEmpty');
+    expect(q('boxes-empty')).toBeNull();
+    expect(q('boxes-examples')?.querySelector('h2')?.textContent).toBe('boxesExampleTitle');
+    expect(examples().map((card) => card.querySelector('[data-testid="box-name"]')?.textContent)).toEqual(['boxesExampleBookingName', 'boxesExampleReportName']);
     expect(q('boxes-start-prompt')?.textContent).toBe('boxesStartPrompt');
     expect(h.listBoxes).not.toHaveBeenCalled();
     expect(h.listOpenDesigns).not.toHaveBeenCalled();
+  });
+
+  it('draws each example like a hand-over that waits for review, marked as an example, with nothing to press', async () => {
+    await render();
+    for (const card of examples()) {
+      expect(card.dataset.waiting).toBe('review');
+      expect(card.querySelector('[data-testid="box-example-tag"]')?.textContent).toBe('boxesExampleTag');
+      expect(card.querySelector('[data-testid="box-handed-over"]')?.textContent).toContain('boxesHandedOver');
+      expect(card.querySelector<HTMLImageElement>('[data-testid="box-review-shot"] img')?.src).toMatch(/^data:image\/svg\+xml,/);
+      expect(card.querySelector('button, a')).toBeNull();
+    }
   });
 
   it('asks the visitor to sign in before copying the prompt, and copies nothing when they close it', async () => {

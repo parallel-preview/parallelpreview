@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +193,98 @@ func needChromium(t *testing.T) {
 	t.Helper()
 	if _, err := FindChromium(); err != nil {
 		t.Skip(err)
+	}
+}
+
+// A product that records hears a voice in the tester's browser and records it; there is still no camera. When the
+// product breaks its own recording (here: a button that asks for a device that is not there), the error still shows.
+const testerMicE2EPage = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>mic e2e</title>
+<body style="margin:20px;font:16px sans-serif">
+<button id=mic>record</button><button id=cam>camera</button><button id=broken>broken record</button>
+<p id=out>idle</p>
+<script>
+const out = document.getElementById('out');
+document.getElementById('mic').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new AudioContext(), meter = ctx.createAnalyser(), data = new Uint8Array(meter.fftSize), chunks = [];
+    ctx.createMediaStreamSource(stream).connect(meter);
+    const rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.start();
+    let peak = 0;
+    const timer = setInterval(() => { meter.getByteTimeDomainData(data); peak = Math.max(peak, ...data.map((v) => Math.abs(v - 128))); }, 50);
+    await new Promise((ok) => setTimeout(ok, 2500));
+    clearInterval(timer);
+    await new Promise((ok) => { rec.onstop = ok; rec.stop(); });
+    out.textContent = 'peak:' + peak + ' bytes:' + new Blob(chunks).size;
+  } catch (e) { out.textContent = 'mic failed ' + e.name; }
+};
+document.getElementById('cam').onclick = () => navigator.mediaDevices.getUserMedia({ video: true }).then(() => { out.textContent = 'camera on' }, (e) => { out.textContent = 'camera failed ' + e.name });
+document.getElementById('broken').onclick = () => navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: 'gone' } } }).then(() => { out.textContent = 'recording' }, (e) => { out.textContent = 'broken failed ' + e.name });
+</script>`
+
+// micClips returns a folder with en.wav and zh.wav: the box image's, or made here with espeak-ng.
+func micClips(t *testing.T) string {
+	t.Helper()
+	if _, err := os.Stat("/opt/psbx/fake-mic/zh.wav"); err == nil {
+		return "/opt/psbx/fake-mic"
+	}
+	if _, err := exec.LookPath("espeak-ng"); err != nil {
+		t.Skip("no voice clips: needs /opt/psbx/fake-mic or espeak-ng")
+	}
+	dir := t.TempDir()
+	for name, args := range map[string][]string{"en.wav": {"-v", "en-us", "Hello, this is a voice input test."}, "zh.wav": {"-v", "cmn-latn-pinyin", "你好，這是語音輸入測試。"}} {
+		if out, err := exec.Command("espeak-ng", append([]string{"-s", "150", "-w", filepath.Join(dir, name)}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("espeak-ng: %v %s", err, out)
+		}
+	}
+	return dir
+}
+
+func TestTesterScreenMicE2E(t *testing.T) {
+	needChromium(t)
+	mic := micClips(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(testerMicE2EPage))
+	}))
+	defer srv.Close()
+	for _, lang := range []string{"zh-TW", "en"} {
+		ts := &Manager{Options: Options{ProfileDir: t.TempDir(), MicDir: mic}}
+		shot, err := ts.Open(context.Background(), OpenRequest{ID: "m", URL: srv.URL, Lang: lang})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := ts.get("m")
+		marks := map[string]int{}
+		for _, m := range shot.Marks {
+			marks[m.Text] = m.N
+		}
+		// tap presses a button and waits for out to start with want
+		tap := func(name, want string) string {
+			t.Helper()
+			if _, err := s.Act(Step{Action: "click", Mark: marks[name]}); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+				v, _, _ := s.c.eval("document.getElementById('out').textContent", 5*time.Second)
+				if _ = json.Unmarshal(v, &got); strings.HasPrefix(got, want) {
+					return got
+				}
+			}
+			t.Fatalf("%s: after tapping %q the page says %q, want %q", lang, name, got, want)
+			return ""
+		}
+		var peak, size int
+		if got := tap("record", "peak:"); true {
+			if _, err := fmt.Sscanf(got, "peak:%d bytes:%d", &peak, &size); err != nil || peak < 20 || size == 0 {
+				t.Fatalf("%s: the product should hear a voice and record it: %q", lang, got)
+			}
+		}
+		tap("camera", "camera failed NotFoundError")
+		tap("broken record", "broken failed OverconstrainedError")
+		ts.CloseAll()
 	}
 }

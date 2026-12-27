@@ -22,6 +22,8 @@ const ArrowLeftIcon = iconRegistry['arrow-left'];
 
 interface Props {
   title: string;
+  // Replaces the title and status lines with a block that is tappable itself (a draft page on a phone opens its menu); back keeps only the arrow
+  heading?: ReactNode;
   clientName?: string;
   status?: ReactNode;
   actions?: ReactNode;
@@ -53,13 +55,13 @@ function BackToOriginButton({ url, size }: { url: string; size: 'sm' | 'lg' }) {
   );
 }
 
-export function BoxPageBar({ title, clientName, status, actions, originUrl, actionSize = 'sm', onBack }: Props) {
+export function BoxPageBar({ title, heading: ownHeading, clientName, status, actions, originUrl, actionSize = 'sm', onBack }: Props) {
   const { t } = useTranslation();
   // Opened as an overlay on top of that conversation (a review card in the conversation): the person is already there, so no
   // "back to conversation"
   const inOverlay = useInOverlay();
   const origin = inOverlay ? null : visibleOriginLink(originUrl);
-  const heading = (
+  const heading = ownHeading ? null : (
     <span className="flex min-w-0 flex-col justify-center">
       <span className="truncate font-heading text-[15px] font-medium leading-[20px]" data-testid="box-page-title">{title}</span>
       <span className="truncate text-[12px] leading-[16px] text-muted-foreground" title={clientName || undefined} data-testid="box-page-status">
@@ -83,7 +85,7 @@ export function BoxPageBar({ title, clientName, status, actions, originUrl, acti
         <button
           type="button"
           onClick={onBack}
-          className="flex min-w-0 items-center gap-2 py-1 text-left"
+          className={`flex items-center gap-2 py-1 text-left ${ownHeading ? 'shrink-0' : 'min-w-0'}`}
           style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}
           aria-label={t('back')}
           data-testid="box-page-back"
@@ -98,7 +100,8 @@ export function BoxPageBar({ title, clientName, status, actions, originUrl, acti
           {heading}
         </div>
       )}
-      <div className="min-w-0 flex-1" />
+      {ownHeading && <div className="flex min-w-0" style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>{ownHeading}</div>}
+      <div className={ownHeading ? 'flex-1' : 'min-w-0 flex-1'} />
       <div className="flex shrink-0 items-center gap-2" style={{ WebkitAppRegion: 'no-drag' } as CSSProperties}>
         {origin && <BackToOriginButton url={origin} size={actionSize} />}
         {actions}

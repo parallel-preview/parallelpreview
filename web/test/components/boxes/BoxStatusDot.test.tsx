@@ -89,7 +89,7 @@ describe('BoxCard status line', () => {
     const shot = container.querySelector<HTMLElement>('[data-testid="box-review-shot"]')!;
     const actions = container.querySelector<HTMLElement>('[data-testid="box-actions"]')!;
     expect(shot.parentElement).toBe(item);
-    expect(actions.parentElement).toBe(container.querySelector('[data-testid="box-name"]')!.parentElement);
+    expect(actions.parentElement).toBe(container.querySelector('[data-testid="box-meta"]')!.parentElement);
     expect(actions.parentElement?.parentElement).toBe(item);
     expect(shot.nextElementSibling).toBe(actions.parentElement);
     expect([...actions.querySelectorAll('button')].map((button) => button.dataset.testid)).toEqual(['box-close', 'box-primary']);

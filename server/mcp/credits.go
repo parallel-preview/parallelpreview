@@ -11,6 +11,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"github.com/parallel-preview/parallelpreview/server/boxes"
 	"github.com/parallel-preview/parallelpreview/server/brand"
 )
 
@@ -97,7 +98,7 @@ func (c *creditsCache) put(tenantID string, snap creditsSnapshot) {
 // (an estimate only; the member service makes the real call).
 func creditsLine(remaining, burnPerHour float64, usedUp bool) string {
 	if usedUp {
-		return "credits: none left. The current task may go on until the credit limit for one task is reached; then boxes are frozen where they can be, not deleted: /work is kept, and 24 hours after they froze they are archived (kept 30 days; restoring one needs credits). Tell the person their credits are used up; after credits are added, the next call that acts on a frozen box (sandbox_exec, sandbox_shot and the like) thaws it."
+		return "credits: none left. The current task may go on until the credit limit for one task is reached; then boxes are frozen where they can be, not deleted: /work is kept, and 24 hours after they froze they are archived (kept " + durationText(boxes.ColdRetention) + "; restoring one needs credits). Tell the person their credits are used up; after credits are added, the next call that acts on a frozen box (sandbox_exec, sandbox_shot and the like) thaws it."
 	}
 	if burnPerHour <= 0 {
 		return ""
@@ -114,7 +115,7 @@ func creditsLine(remaining, burnPerHour float64, usedUp bool) string {
 // about this account's credits, followed by how to get credits (howTo). It is empty when no warning is needed.
 func directCreditsLine(remaining, burnPerHour float64, usedUp bool, howTo string) string {
 	if usedUp {
-		return "credits: none left. No new box can start and frozen boxes cannot be woken until credits are added; running boxes go on until the account's credit limit is reached, then they are frozen where they can be, not deleted: /work is kept, and 24 hours after they froze they are archived (kept 30 days; restoring one needs credits). Tell the person their " + brand.Name + " credits are used up. " + howTo + " After credits are added, the next call that acts on a frozen box (sandbox_exec, sandbox_shot and the like) thaws it."
+		return "credits: none left. No new box can start and frozen boxes cannot be woken until credits are added; running boxes go on until the account's credit limit is reached, then they are frozen where they can be, not deleted: /work is kept, and 24 hours after they froze they are archived (kept " + durationText(boxes.ColdRetention) + "; restoring one needs credits). Tell the person their " + brand.Name + " credits are used up. " + howTo + " After credits are added, the next call that acts on a frozen box (sandbox_exec, sandbox_shot and the like) thaws it."
 	}
 	if burnPerHour <= 0 {
 		return ""

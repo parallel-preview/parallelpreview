@@ -73,6 +73,7 @@ func TestDedicatedEgressGoesThroughTheGateway(t *testing.T) {
 	if _, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "fixed"}); err == nil {
 		t.Fatal("unknown egress mode must be refused")
 	}
+	planIP(t, h, tenant.TenantID)
 	b1, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"})
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +183,7 @@ func TestRotateGivesRunningDedicatedBoxesTheNewCredential(t *testing.T) {
 		f.heartbeat(t, id, 0, 0, nil)
 	}
 	tenant, key := seedTenant(t, h.pool, "tenant-egress-rotate", PlanPro, 4302)
+	planIP(t, h, tenant.TenantID)
 	var boxes []*Box
 	for range 2 {
 		b, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"})
@@ -221,6 +223,7 @@ func TestDedicatedEgressNeverUsesAnEC2Box(t *testing.T) {
 	addrs := newFakeAddresses()
 	useEgress(h, addrs, "dev")
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-ec2", PlanPro, 4302)
+	planIP(t, h, tenant.TenantID)
 	spare := h.spare()
 	if _, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"}); err == nil {
 		t.Fatal("a dedicated box with no microVM host must not start")
@@ -237,6 +240,7 @@ func TestEgressProxyCredentialAndGatewaySync(t *testing.T) {
 	useEgress(h, addrs, "dev")
 	tenant, key := seedTenant(t, h.pool, "tenant-egress-proxy", PlanPro, 4303)
 
+	planIP(t, h, tenant.TenantID)
 	code, p := proxyOf(t, h, key, "")
 	if code != 200 || p.PublicIP == "" {
 		t.Fatalf("proxy: %d %+v", code, p)
@@ -296,7 +300,11 @@ func TestEgressProxyCredentialAndGatewaySync(t *testing.T) {
 	if _, accs := gatewaySync(t, h, "gw-1", "gw-token", `{}`); len(accs) != 0 {
 		t.Fatalf("a released IP is gone from the gateway: %+v", accs)
 	}
-	// Ask again: a new address and new credentials
+	// The account has no fixed IP any more: none is allocated by itself. Assign one again: a new address and new credentials
+	if code, _ := proxyOf(t, h, key, ""); code != 403 {
+		t.Fatalf("the account gave its IP back: %d", code)
+	}
+	planIP(t, h, tenant.TenantID)
 	if code, p2 := proxyOf(t, h, key, ""); code != 200 || p2.PublicIP == p.PublicIP || p2.ProxyURL == rotated.ProxyURL {
 		t.Fatalf("after release a new IP and credential: %d %+v", code, p2)
 	}
@@ -317,19 +325,14 @@ func TestEgressGatewayFull(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 5; i++ {
 		tenant, _ := seedTenant(t, h.pool, "tenant-egress-full-"+string(rune('a'+i)), PlanPro, int64(4400+i))
-		p, err := h.svc.EgressProxyFor(ctx, tenant.TenantID, false)
-		if err != nil {
-			t.Fatalf("tenant %d: %v", i, err)
-		}
-		e, _ := h.store.ActiveEgressIP(ctx, tenant.TenantID)
+		e := planIP(t, h, tenant.TenantID)
 		if seen[e.PrivateIP] || e.PrivateIP == "10.61.5.10" {
 			t.Fatalf("address %s given twice or the entry address given away", e.PrivateIP)
 		}
 		seen[e.PrivateIP] = true
-		_ = p
 	}
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-full-z", PlanPro, 4499)
-	_, err := h.svc.EgressProxyFor(ctx, tenant.TenantID, false)
+	_, err := h.svc.EnsureEgressResource(ctx, tenant.TenantID, "default", "")
 	var ue *UserError
 	if !errors.As(err, &ue) || ue.Status != 503 {
 		t.Fatalf("a full gateway: %v", err)
@@ -343,7 +346,7 @@ func TestHoldKeepsTheEgressIP(t *testing.T) {
 	ctx := context.Background()
 	addrs := newFakeAddresses()
 	useEgress(h, addrs, "dev")
-	h.svc.egressIdleRelease = 30 * 24 * time.Hour
+	h.svc.egressIdleRelease = 24 * time.Hour
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-hold", PlanPro, 4304)
 	h.sql(`INSERT INTO member_bindings (member_id, tenant_id) VALUES ('dev:member-hold', $1)`, tenant.TenantID)
 	hdr := map[string]string{"X-Internal-Token": "internal-token"}
@@ -358,9 +361,7 @@ func TestHoldKeepsTheEgressIP(t *testing.T) {
 	if code, _ := h.call(h.internal, "POST", "/internal/egress-ips/hold", "", []byte(`{"memberId":"nobody","until":"`+until+`"}`), hdr); code != 404 {
 		t.Fatalf("unknown member: %d", code)
 	}
-	if _, err := h.svc.EgressProxyFor(ctx, tenant.TenantID, false); err != nil {
-		t.Fatal(err)
-	}
+	planIP(t, h, tenant.TenantID)
 	code, body := h.call(h.internal, "POST", "/internal/egress-ips/hold", "", []byte(`{"memberId":"dev:member-hold","until":"`+until+`"}`), hdr)
 	if code != 200 || !strings.Contains(body, `"holdUntil":"`+until+`"`) {
 		t.Fatalf("hold: %d %s", code, body)
@@ -490,9 +491,7 @@ func fillEgress(t *testing.T, h *harness, prefix string, from, n int) []string {
 	var ids []string
 	for i := from; i < from+n; i++ {
 		tenant, _ := seedTenant(t, h.pool, fmt.Sprintf("%s-%d", prefix, i), PlanPro, 77000+fillGitHubID.Add(1))
-		if _, err := h.svc.EnsureEgressIP(context.Background(), tenant.TenantID); err != nil {
-			t.Fatalf("egress IP for %s: %v", tenant.TenantID, err)
-		}
+		planIP(t, h, tenant.TenantID)
 		ids = append(ids, tenant.TenantID)
 	}
 	return ids

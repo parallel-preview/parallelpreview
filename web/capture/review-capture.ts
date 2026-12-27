@@ -88,6 +88,8 @@ function start() {
   }, 1000);
   // Navigation inside the product: hand over this page's last events and changes first; the next page continues from a full snapshot.
   window.addEventListener('pagehide', () => { flushEvents(); if (connected) flushReplay(); });
+  // The product starts or stops listening: hand it over at once, since the review page goes on to ask who the speech is for (lib/reviewTalk.ts).
+  window.addEventListener('psbx-mic', flushEvents);
 
   window.addEventListener('message', (event) => {
     if (event.source !== window.parent || event.origin !== appOrigin || !isAppToPage(event.data)) return;
@@ -99,6 +101,8 @@ function start() {
       // The laser pointer draws on the product page's own SVG, so rrweb records it and screenshots capture it (laser.ts in the review package)
       pageLaser(window, installReviewLaser);
       (window as Window & { __psbxReviewLaser?: (on: boolean) => void }).__psbxReviewLaser?.(data.on);
+    } else if (data.type === 'hear') {
+      (window as Window & { __psbxReviewHear?: (on: boolean) => void }).__psbxReviewHear?.(data.on);
     } else if (data.type === 'shot') {
       shotQueue = shotQueue.then(shootViewport).then((image) => send({ psbx: 'review-page', type: 'shot', id: data.id, image }),
         (error) => send({ psbx: 'review-page', type: 'shot', id: data.id, error: String(error && error.message || error) }));

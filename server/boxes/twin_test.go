@@ -230,6 +230,63 @@ func TestReviewTwinTestsEachHandOverAgainstPostgres(t *testing.T) {
 	}
 }
 
+// When the testers' browser has a microphone, every step and the call that writes the points know the product hears a
+// recorded voice; a box on an older image without it does not mention it.
+func TestReviewTwinKnowsTheMicrophoneAgainstPostgres(t *testing.T) {
+	h, b, backend, _ := twinFixture(t)
+	ctx := context.Background()
+	turn := 0
+	backend.answerFor = func(req ai.Request) string {
+		if strings.Contains(req.SystemPrompt, "tell your AI what to change") {
+			return `{"findings":[]}`
+		}
+		if req.Action != twin.TwinAction {
+			return "{}"
+		}
+		if turn++; turn%2 == 1 {
+			return `{"title":"開始收音","note":"按開始收音","action":{"action":"click","mark":1}}`
+		}
+		return `{"title":"看得到音量","note":"音量在動","done":true}`
+	}
+	// prompts hands over a version and returns what the twin was asked this round (two steps and the verdict)
+	prompts := func(b *Box, what string) []string {
+		t.Helper()
+		backend.mu.Lock()
+		backend.prompts = nil
+		backend.mu.Unlock()
+		h.svc.afterReview(ctx, b, webReview(t, h, b, what))
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		var out []string
+		for _, p := range backend.prompts {
+			if p.Action == twin.TwinAction {
+				out = append(out, p.Prompt)
+			}
+		}
+		if len(out) != 3 {
+			t.Fatalf("twin prompts = %d, want 2 steps and the verdict", len(out))
+		}
+		return out
+	}
+	for i, p := range prompts(b, "錄音做好了") {
+		if strings.Contains(p, twin.MicNote) {
+			t.Fatalf("prompt %d speaks of a microphone this box does not have:\n%s", i, p)
+		}
+	}
+	if _, err := h.pool.Exec(`UPDATE boxes SET boxd_features = array_append(boxd_features, $2) WHERE id=$1`, b.ID, FeatureTesterMic); err != nil {
+		t.Fatal(err)
+	}
+	b, err := h.store.Get(ctx, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range prompts(b, "錄音再改一版") {
+		if strings.Count(p, twin.MicNote) != 1 {
+			t.Fatalf("prompt %d should say once what the microphone hears:\n%s", i, p)
+		}
+	}
+}
+
 // A box on an old image has no tester screens: the clone is recorded as failed with the reason, and the hand-over is not held up.
 func TestReviewTwinNeedsTesterScreensAgainstPostgres(t *testing.T) {
 	h, b, _, backend, owner := publishFixture(t)

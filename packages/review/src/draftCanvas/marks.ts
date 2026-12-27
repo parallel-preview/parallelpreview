@@ -74,12 +74,17 @@ export function pageOfMark(pages: DraftPage[], boards: DraftBoard[], mark: Draft
   return best;
 }
 
-/** The view on opening and on a new page. A page fits and is centered; all screens stay readable: fit the width, but not below 40%, starting at the top left */
-export function fitView(mode: 'all' | 'page', size: DraftSize, stage: DraftSize): DraftView {
+/**
+ * The view on opening and on a new page. A page fits and is centered; all screens stay readable: fit the width, but not below 40%, starting at the top left.
+ * fill (one by one on a phone): a portrait screen fills the width and a landscape one the height, from the top left, so circling is precise without zooming; on a tablet one phone is at most 520 wide.
+ */
+export function fitView(mode: 'all' | 'page', size: DraftSize, stage: DraftSize, fill = false): DraftView {
   if (!(size.width > 0) || !(size.height > 0) || !(stage.width > 0) || !(stage.height > 0)) return { x: 0, y: 0, scale: 1 };
-  const pad = mode === 'page' ? 12 : 24;
+  const pad = mode === 'page' ? fill ? 8 : 12 : 24;
   const wide = (stage.width - pad * 2) / size.width, tall = (stage.height - pad * 2) / size.height;
-  const scale = mode === 'page' ? clamp(Math.min(wide, tall), MIN_SCALE, 1) : clamp(wide, 0.4, 0.8);
+  const scale = mode === 'all' ? clamp(wide, 0.4, 0.8)
+    : fill ? clamp(Math.max(Math.min(wide, 520 / size.width), tall), MIN_SCALE, MAX_SCALE)
+    : clamp(Math.min(wide, tall), MIN_SCALE, 1);
   const w = size.width * scale, h = size.height * scale;
   return { scale, x: w + pad * 2 <= stage.width ? (stage.width - w) / 2 : pad, y: h + pad * 2 <= stage.height ? (stage.height - h) / 2 : pad };
 }

@@ -16,6 +16,7 @@ vi.mock('../../src/stores/authStore', () => ({ updateMemberSession: vi.fn() }));
 vi.mock('../../src/lib/clientLog', () => ({ reportError: vi.fn() }));
 
 const { sendReport } = await import('../../src/lib/reports');
+const { setGuestName } = await import('../../src/lib/reportSender');
 const { readReportReceiptStatus } = await import('../../src/lib/useReportReceipt');
 const { api } = await import('../../src/api/client');
 
@@ -50,7 +51,8 @@ describe('design reports', () => {
   });
 
   it('sends a design report without signing in as this device\'s guest, straight to the design', async () => {
-    const stored = new Map<string, string>([['psbx.guestName', '小明']]);
+    const stored = new Map<string, string>();
+    setGuestName('小明');
     vi.stubGlobal('localStorage', { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => { stored.set(k, v); }, removeItem: (k: string) => { stored.delete(k); } });
     const fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, reportId, reviewId: 'dsn_2', receiptToken: `rr1.dsg_abc.${reportId}.1.sig` }), { status: 200 }));
     vi.stubGlobal('fetch', fetch);
@@ -65,7 +67,7 @@ describe('design reports', () => {
       expect((init.body as FormData).get('account')).toBeNull();
       expect(h.apiRequest).not.toHaveBeenCalled();
       expect(receipt.receiptToken).toBe(`rr1.dsg_abc.${reportId}.1.sig`);
-    } finally { vi.unstubAllGlobals(); }
+    } finally { setGuestName(''); vi.unstubAllGlobals(); }
   });
 
   it('leaves who sent it to the server for a signed-in member', async () => {

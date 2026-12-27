@@ -189,7 +189,7 @@ func organizeMaterial(report *HumanReport) (string, []organizeImage) {
 			var transcript []TranscriptSegment
 			_ = json.Unmarshal(fields["transcript"], &transcript)
 			for _, seg := range transcript {
-				fmt.Fprintf(&b, "%s %s\n", clockTime(seg.StartMs), seg.Text)
+				fmt.Fprintf(&b, "%s %s%s\n", clockTime(int64(seg.StartMs)), seg.toldTo(), seg.Text)
 			}
 			continue
 		}
@@ -207,11 +207,22 @@ func organizeMaterial(report *HumanReport) (string, []organizeImage) {
 	return b.String(), images
 }
 
-// TranscriptSegment is one segment of a recording transcript (milliseconds).
+// TranscriptSegment is one segment of a recording transcript (milliseconds). When To is "product", the person said it
+// to the product while using it (the product was listening too): it is not something to change.
+// Times follow the microphone's samples, so after the recording was split mid-way (a screenshot, another speaker) they carry fractions.
 type TranscriptSegment struct {
-	StartMs int64  `json:"startMs"`
-	EndMs   int64  `json:"endMs"`
-	Text    string `json:"text"`
+	StartMs float64 `json:"startMs"`
+	EndMs   float64 `json:"endMs"`
+	Text    string  `json:"text"`
+	To      string  `json:"to,omitempty"`
+}
+
+// toldTo is the note put before the line for the model; lines said to the AI have none.
+func (seg TranscriptSegment) toldTo() string {
+	if seg.To == "product" {
+		return "(said to the product while using it, not feedback) "
+	}
+	return ""
 }
 
 func clockTime(ms int64) string {

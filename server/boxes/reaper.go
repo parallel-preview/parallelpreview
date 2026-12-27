@@ -15,11 +15,11 @@ import (
 // reaper.go reconciles every 30 seconds; the boxes table is the source of truth:
 //   1. Expired takeovers are closed.
 //   2. Boxes (spare or cold start) that have not reported 5 minutes after boot are retired; the spare pool refills.
-//   3. Reported boxes with no heartbeat for 3 minutes: check EC2; if the machine is gone, or it is there but boxd does not answer, mark interrupted.
+//   3. Reported boxes with no heartbeat for 3 minutes: check EC2; if the machine is gone, or it is there but boxd does not answer, mark interrupted. Stopping boxes are not checked.
 //   4. Cold-started boxes that reported but whose claim has not succeeded are claimed again (control restarted midway).
 //   5. Machines tagged psbx:box that are missing from the table or already final (orphans) are terminated; live boxes whose machine is gone are marked interrupted.
 //   6. Boxes running longer than 10 hours get a fresh ECR token.
-//   7. Boxes stuck in stopping get their cleanup finished (even with the machine gone, the tenant's quota must be released).
+//   7. Boxes stuck in stopping for 5 minutes get their cleanup finished: if still answering their persistent folders are saved first, then the machine is reclaimed (even with the machine gone, the tenant's quota must be released).
 //   8. Devices still held by boxes that have ended are reclaimed (otherwise the emulator keeps its slot and keeps billing the tenant).
 //   8b. Fixed egress IPs still bound to ended boxes (interrupted, host gone) are unbound and their private IPs returned (egress.go).
 //   9. Idle policy: microVM boxes idle for freezeAfter are frozen; frozen boxes are reclaimed per idleTimeoutMin (frozenRetention if unset):
@@ -34,7 +34,8 @@ const (
 	ReaperInterval    = 30 * time.Second
 	bootDeadline      = 5 * time.Minute
 	heartbeatDeadline = 3 * time.Minute
-	// If hostd misses a single stop, the box stays stuck in stopping: it still counts against the tenant's quota and nothing reclaims it.
+	// If hostd misses a single stop, or the control stopping a box goes away midway, the box stays stuck in stopping: it still counts against the tenant's quota and nothing reclaims it.
+	// Counted from the start of the stop (heartbeats and running calls of a stopping box do not bump updated_at); saving persistent folders on stop takes at most persistStopLimit, well within it.
 	stopDeadline = 5 * time.Minute
 	// Device hosts report every 3 seconds; 90 seconds of silence means dead.
 	deviceHostHeartbeatDeadline = 90 * time.Second
@@ -51,6 +52,8 @@ type Reaper struct {
 	thawing sync.Map
 	// freezeFails tracks, per box whose idle freeze keeps failing, how many failures in a row and until when not to retry (freezeFailed).
 	freezeFails sync.Map
+	// finishing records which boxes are being finished up in the background (finishStop), one run per box at a time.
+	finishing sync.Map
 }
 
 // freezeFailLimit: after this many idle-freeze failures in a row, pause freezeFailBackoff before retrying. A freeze timeout waits 4 minutes on hostd and a reaper round runs serially,
@@ -135,9 +138,8 @@ func (r *Reaper) Once(ctx context.Context) {
 			s.retire(ctx, b, "boot timeout: boxd never reported")
 			continue
 		case b.Status == StatusStopping && now.Sub(b.UpdatedAt) > stopDeadline:
-			log.Printf("[reaper] box %s stuck in stopping for over %s, finishing cleanup", b.ID, stopDeadline)
-			s.FinishStop(ctx, b)
-			continue
+			// until it is reclaimed its machine still counts as in use (byInstance), or the machine saving the folders would be closed below as an orphan
+			r.finishStop(ctx, b)
 		case b.Status == StatusClaimed && b.Reported() && b.ReadyAt == nil:
 			s.ClaimReported(b)
 		}
@@ -151,12 +153,12 @@ func (r *Reaper) Once(ctx context.Context) {
 		}
 	}
 	if s.launcher != nil {
-		r.checkStale(ctx, withInstance)
+		r.checkStale(ctx, withInstance, now)
 		r.reapOrphans(ctx, byInstance)
 		r.checkDedicated(ctx, withInstance)
 	}
 	if s.microvm != nil {
-		r.checkMicroVM(ctx, onMicroVM)
+		r.checkMicroVM(ctx, onMicroVM, now)
 		r.retryFrozenDevices(ctx, onMicroVM)
 		r.checkHosts(ctx)
 	}
@@ -173,16 +175,28 @@ func (r *Reaper) Once(ctx context.Context) {
 	}
 }
 
-// checkMicroVM: for boxes with a lost heartbeat, ask hostd whether the slot is still there; freeze ready boxes that are idle long enough, not taken over and not recording.
-func (r *Reaper) checkMicroVM(ctx context.Context, list []*Box) {
+// finishStop reclaims a box stuck in stopping in the background: its persistent folders are saved first, at most persistStopLimit; the reaper goes one box at a time and other boxes must not wait on it.
+func (r *Reaper) finishStop(ctx context.Context, b *Box) {
+	if _, busy := r.finishing.LoadOrStore(b.ID, true); busy {
+		return
+	}
+	log.Printf("[reaper] box %s stuck in stopping for over %s, finishing cleanup", b.ID, stopDeadline)
+	go func() {
+		defer r.finishing.Delete(b.ID)
+		r.svc.FinishStop(ctx, b)
+	}()
+}
+
+// checkMicroVM: for boxes with a lost heartbeat, ask hostd whether the slot is still there; freeze ready boxes that are idle long enough, not taken over and not recording. Stopping boxes are reclaimed by whoever stops them; Once finishes those taking too long.
+// now is when list was read: heartbeats and last use are as of then; comparing with the current time, a slow round would make every later box look like it long missed its heartbeat.
+func (r *Reaper) checkMicroVM(ctx context.Context, list []*Box, now time.Time) {
 	s := r.svc
-	now := s.now()
 	for _, b := range list {
 		if b.Status == StatusFrozen {
 			r.reclaimFrozen(ctx, b)
 			continue
 		}
-		if !b.Reported() {
+		if !b.Reported() || b.Status == StatusStopping {
 			continue
 		}
 		if now.Sub(b.UpdatedAt) > heartbeatDeadline {
@@ -227,7 +241,7 @@ func (r *Reaper) checkMicroVM(ctx context.Context, list []*Box) {
 		if afterReview {
 			idleFor = s.reviewFreezeAfter
 		}
-		if !afterReview && b.LastUsedAt != nil && s.now().Sub(*b.LastUsedAt) < s.freezeAfter {
+		if !afterReview && b.LastUsedAt != nil && now.Sub(*b.LastUsedAt) < s.freezeAfter {
 			continue
 		}
 		// The person has it open in the app (box page, handover, using it, watching the screen; the app checks in every minute): it is in use, so neither the box nor its phone freezes.
@@ -735,14 +749,13 @@ func (r *Reaper) machineAnswers(ctx context.Context, h *Host, boxes []*Box) stri
 	return ""
 }
 
-// checkStale checks machine state and boxd health for boxes without a heartbeat for 3 minutes.
-func (r *Reaper) checkStale(ctx context.Context, boxes []*Box) {
+// checkStale checks machine state and boxd health for boxes without a heartbeat for 3 minutes; stopping boxes are not checked, and now is when boxes was read (both as in checkMicroVM).
+func (r *Reaper) checkStale(ctx context.Context, boxes []*Box, now time.Time) {
 	s := r.svc
-	now := s.now()
 	var stale []*Box
 	var ids []string
 	for _, b := range boxes {
-		if b.Reported() && now.Sub(b.UpdatedAt) > heartbeatDeadline {
+		if b.Reported() && b.Status != StatusStopping && now.Sub(b.UpdatedAt) > heartbeatDeadline {
 			stale = append(stale, b)
 			ids = append(ids, b.InstanceID)
 		}

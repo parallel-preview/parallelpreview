@@ -61,6 +61,7 @@ func TestDedicatedEgressMovesToAnotherHostWhenHostdRefusesIt(t *testing.T) {
 	f.egressNotOnHost["h1"] = true
 	f.mu.Unlock()
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-retry1", PlanPro, 4811)
+	planIP(t, h, tenant.TenantID)
 
 	b, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"})
 	if err != nil {
@@ -111,6 +112,7 @@ func TestWarmClaimMovesToAnotherHostWhenDedicatedEgressFails(t *testing.T) {
 	}
 	provisions := f.called("h1 POST /v1/boxes") + f.called("h2 POST /v1/boxes")
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-retry3", PlanPro, 4813)
+	planIP(t, h, tenant.TenantID)
 
 	b, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"})
 	if err != nil {
@@ -137,6 +139,7 @@ func TestDedicatedEgressReportsTheHostsTriedWhenEveryHostFails(t *testing.T) {
 	f.egressNotOnHost["h1"], f.egressNotOnHost["h2"] = true, true
 	f.mu.Unlock()
 	tenant, _ := seedTenant(t, h.pool, "tenant-egress-retry4", PlanPro, 4814)
+	planIP(t, h, tenant.TenantID)
 
 	_, err := h.svc.Start(ctx, tenant, StartRequest{Egress: "dedicated"})
 	var ue *UserError

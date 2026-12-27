@@ -461,3 +461,65 @@ func TestResidentBoxFreezesButIsNeverReclaimedAgainstPostgres(t *testing.T) {
 		t.Fatalf("a box that is no longer resident is reclaimed by the idle rules: %s", st)
 	}
 }
+
+// A resident box's hand-over keeps waiting for the next person: after someone presses done checking, sends feedback, closes or clears it in the app, or the AI
+// stops the box, it is still waiting and the box is still there; the pass and the feedback are still recorded. With resident off it behaves like any box.
+func TestResidentBoxReviewKeepsWaitingAgainstPostgres(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	useMicroVM(t, h)
+	tenant, key := seedTenant(t, h.pool, "tenant-resident-review", PlanFree, 2104)
+	b, err := h.svc.Start(ctx, tenant, StartRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reviewID = "rv-resident"
+	h.sql(`INSERT INTO reviews (id, box_id, tenant_id, status, what) VALUES ($1, $2, $3, 'waiting', 'try the dark theme')`, reviewID, b.ID, tenant.TenantID)
+	path := "/v1/boxes/" + b.ID
+	resident := func(on string) {
+		t.Helper()
+		if code, body := h.call(h.rest, http.MethodPut, path+"/resident", key, []byte(`{"resident":`+on+`}`), nil); code != http.StatusOK {
+			t.Fatalf("resident %s: %d %s", on, code, body)
+		}
+	}
+	wantReview := func(when, status string) {
+		t.Helper()
+		r, err := h.svc.GetReview(ctx, b, reviewID)
+		if err != nil || r.Status != status || (r.ClosedAt == nil) != (status == ReviewWaiting) {
+			t.Fatalf("%s: review should be %s: %v %+v", when, status, err, r)
+		}
+	}
+	resident("true")
+
+	if code, body := h.call(h.rest, http.MethodPost, path+"/review/done", key, []byte(`{}`), nil); code != http.StatusOK {
+		t.Fatalf("done: %d %s", code, body)
+	}
+	wantReview("after Done", ReviewWaiting)
+
+	for _, id := range []string{"resident-fb-1", "resident-fb-2"} {
+		sendFeedback(t, h, path+"/reports", key, HumanReport{ID: id, ReviewID: reviewID, Text: "make the toggle bigger"}, nil)
+		wantReview("after feedback "+id, ReviewWaiting)
+	}
+	got := strings.Join(reportIDs(listMessages(t, h, path+"/messages", key)), ",")
+	if !strings.Contains(got, "resident-fb-1") || !strings.Contains(got, "resident-fb-2") {
+		t.Fatalf("feedback on a resident box is still recorded: %s", got)
+	}
+
+	answerUnsavedCheck(h)
+	if code, body := h.call(h.rest, http.MethodDelete, path, key, nil, nil); code != http.StatusOK || !strings.Contains(body, "Not stopped") || strings.Contains(body, "keptUntil") {
+		t.Fatalf("closing a resident box leaves it alone: %d %s", code, body)
+	}
+	if st, reason := h.boxState(b.ID); st != StatusReady {
+		t.Fatalf("a resident box is not stopped: %s %q", st, reason)
+	}
+	wantReview("after Close", ReviewWaiting)
+
+	resident("false")
+	if code, body := h.call(h.rest, http.MethodPost, path+"/review/done", key, []byte(`{}`), nil); code != http.StatusOK {
+		t.Fatalf("done, no longer resident: %d %s", code, body)
+	}
+	wantReview("after Done, no longer resident", ReviewDone)
+	if code, body := h.call(h.rest, http.MethodDelete, path, key, nil, nil); code != http.StatusOK || strings.Contains(body, "Not stopped") {
+		t.Fatalf("a box that is no longer resident stops: %d %s", code, body)
+	}
+}

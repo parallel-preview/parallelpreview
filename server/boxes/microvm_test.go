@@ -434,10 +434,7 @@ func TestStoppingBoxWithDeadHostIsFinishedByReaper(t *testing.T) {
 
 	h.svc.now = func() time.Time { return time.Now().Add(stopDeadline + time.Minute) }
 	NewReaper(h.svc).Once(ctx)
-	done, _ := h.store.Get(ctx, b.ID)
-	if done.Status != StatusTerminated {
-		t.Fatalf("a box stuck in stopping for more than %s must be reclaimed, got %s", stopDeadline, done.Status)
-	}
+	waitFor(t, "the reaper reclaims the box stuck in stopping", func() bool { done, _ := h.store.Get(ctx, b.ID); return done.Status == StatusTerminated })
 	if n, _ := h.store.CountActiveByTenant(ctx, free.TenantID); n != 0 {
 		t.Fatalf("after reclaiming it must not count against the quota: %d", n)
 	}

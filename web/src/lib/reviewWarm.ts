@@ -4,8 +4,10 @@ import { reviewTarget } from './reviewTarget';
 
 // Handover preloading, so that when a box is opened it is already open there and using it takes no waiting:
 // when a box is awake and the AI has handed over a web version, as soon as the app sees it (every list refresh,
-// opening the box page, the sign-in-free review page) it opens the product page hidden; "Use it" just reveals that
-// page, with the product's loading, sign-in and navigation to the screen under test already done in the background.
+// opening the box page, the sign-in-free review page) it opens the product page hidden. By "Use it" the product's
+// loading, sign-in and navigation to the screen under test are already done in the background: the app just reveals
+// that page; a browser swaps in a copy that may use the microphone (frameAllow in reviewSurface), with the scripts,
+// images and sign-in the preload made ready.
 // Up to three pages are kept hidden at once, not counting the one in use: when reviewing several in a row, the next
 // ones are already loaded in the background while the current one is reviewed.
 // Which to open first: the box the person opened comes first, then ones not yet visited, each group in home list order
@@ -15,7 +17,8 @@ import { reviewTarget } from './reviewTarget';
 // (iframes of the same site share one process, as do Android WebViews), and some product pages stay on their splash
 // screen forever (ERR_INSUFFICIENT_RESOURCES). The next page starts loading only after the previous one has loaded and
 // finished fetching its startup files; the page the person wants to use does not queue and loads at once.
-// Leaving "use it" does not close it either (it is hidden again), so going back into the same version finds it as left.
+// In the app, leaving "use it" does not close it either (it is hidden again), so going back into the same version finds
+// it as left; a browser closes it on leaving, so that a hidden page can't hear anything.
 // It closes when this version is done (report sent), the AI hands over a new version, or the box freezes or stops. It
 // also closes after 10 minutes unused with the app in the foreground, since the product page's requests keep the box
 // awake. A closed one is not reopened by the list on its own, only when the person opens that box.
@@ -223,8 +226,9 @@ export function holdReviewSurface(surface: ReviewSurface): void {
   warm.idleMs = 0;
 }
 
-// Leaving "use it": hide it and keep it, so going back in needs no reload (the next list refresh closes it if the
-// version changed, was reviewed, or the box froze).
+// Leaving "use it": hand it back to surface.park (the app hides and keeps it, a browser closes it); this version still
+// counts among the pages waiting for the person (the next list refresh closes it if the version changed, was reviewed,
+// or the box froze).
 // If that pushes hidden pages over three, the last in line among the others is closed: after leaving "use it" the
 // person stays on this box page.
 export function releaseReviewSurface(surface: ReviewSurface): void {

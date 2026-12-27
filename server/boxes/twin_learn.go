@@ -333,8 +333,12 @@ func reportScript(report *HumanReport, points map[string]string, withPictures bo
 			fmt.Fprintf(&b, "Recording %d, what they said:\n", i+1)
 		}
 		for _, seg := range transcript {
+			// What they said to the product is not what they think of it
+			if seg.To == "product" {
+				continue
+			}
 			if withPictures {
-				fmt.Fprintf(&b, "%s %s\n", clockTime(seg.StartMs), seg.Text)
+				fmt.Fprintf(&b, "%s %s\n", clockTime(int64(seg.StartMs)), seg.Text)
 			} else {
 				b.WriteString(seg.Text + " ")
 			}

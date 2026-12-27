@@ -246,6 +246,8 @@ describe('home page', () => {
     await rerender();
     expect(q('boxes-empty')).not.toBeNull();
     expect(q('boxes-start-prompt')?.textContent).toBe('boxesStartPrompt');
+    // Examples are only for signed-out visitors of the public page (BoxesPageGuest.test.tsx)
+    expect(q('boxes-examples')).toBeNull();
   });
 
   // Opening the app wakes frozen handovers among the first two on this tab (lib/wakeAhead.ts), not awake ones, ones without a handover or other products';

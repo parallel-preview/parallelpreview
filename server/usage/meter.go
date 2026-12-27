@@ -35,13 +35,6 @@ import (
 //   Cold snapshots In the same round, each archived box gets one artifact_storage event for the size of its cold
 //                  snapshot in S3 (boxes.cold_bytes), recorded on that box (box_id; whether credits are charged follows
 //                  the trigger, as for runtime). Same rate: 25 credits per GB per month.
-//   Egress IP      egress_ip is metered per account: the minutes during which the account has an egress: dedicated
-//                  box running, counted once however many run at the same time (one IPv4).
-//                  Each account has one watermark (egress_ip_meter.metered_until): in the transaction that meters a
-//                  dedicated box's runtime span, only the part after the watermark is written as one egress_ip event
-//                  (recorded on this box, not multiplied by slots), and the watermark moves to the end of the span.
-//                  Frozen time is not metered. While the account's dedicated IP is on hold (included in the member's
-//                  plan on the hosted service), the watermark still moves but nothing is recorded.
 // (box_id, kind, at) is unique, so reruns don't duplicate. Rates computes cost_usd and credits; on insert the
 // usage_events trigger (usage_events_charge_employee_only) decides whether credits are charged: boxes opened by
 // staff accounts (boxes.employee) are charged; boxes opened for direct use are charged only when at is after
@@ -170,9 +163,8 @@ func (m *Meter) insert(ctx context.Context, tx *sql.Tx, e Event) error {
 
 // write moves a watermark and writes the event in one transaction. advance is the watermark's compare-and-set;
 // false means another task already moved it (this span is metered), so the whole write is dropped. A nil advance
-// means there is no watermark (artifact storage relies on the unique index). then runs next in the same
-// transaction (the egress IP for a runtime span).
-func (m *Meter) write(ctx context.Context, e Event, advance func(tx *sql.Tx) (bool, error), then ...func(tx *sql.Tx) error) error {
+// means there is no watermark (artifact storage relies on the unique index).
+func (m *Meter) write(ctx context.Context, e Event, advance func(tx *sql.Tx) (bool, error)) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -187,11 +179,6 @@ func (m *Meter) write(ctx context.Context, e Event, advance func(tx *sql.Tx) (bo
 	if err := m.insert(ctx, tx, e); err != nil {
 		return err
 	}
-	for _, f := range then {
-		if err := f(tx); err != nil {
-			return err
-		}
-	}
 	return tx.Commit()
 }
 
@@ -205,16 +192,13 @@ func advanced(res sql.Result, err error) (bool, error) {
 }
 
 type runtimeRow struct {
-	id, tenant, lifecycle, placement, status, egress, egressID string
-	size                                                       float64 // slots (boxes.size is numeric; half a slot is 0.5)
-	readyAt                                                    time.Time
-	meteredUntil, terminatedAt                                 sql.NullTime
+	id, tenant, lifecycle, placement, status string
+	size                                     float64 // slots (boxes.size is numeric; half a slot is 0.5)
+	readyAt                                  time.Time
+	meteredUntil, terminatedAt               sql.NullTime
 }
 
-// MeterRuntime meters each box that reached ready up to the last whole minute, or to when it ended. Spans are
-// metered in order of their start, earliest first: that way the egress_ip watermark of an account with several
-// dedicated-egress boxes covers exactly the union of their spans in one round (if a later-starting span went
-// first, the part of an earlier span before the watermark would be lost).
+// MeterRuntime meters each box that reached ready up to the last whole minute, or to when it ended.
 func (m *Meter) MeterRuntime(ctx context.Context) error {
 	list, err := m.runtimeRows(ctx)
 	if err != nil {
@@ -231,11 +215,11 @@ func (m *Meter) MeterRuntime(ctx context.Context) error {
 }
 
 func (m *Meter) runtimeRows(ctx context.Context) ([]runtimeRow, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id, tenant_id, lifecycle, placement_kind, status, egress, size, ready_at, metered_until, terminated_at,egress_id FROM boxes
+	rows, err := m.db.QueryContext(ctx, `SELECT id, tenant_id, lifecycle, placement_kind, status, size, ready_at, metered_until, terminated_at FROM boxes
 		WHERE tenant_id IS NOT NULL AND ready_at IS NOT NULL AND (
 			status IN ('ready', 'takeover', 'stopping')
 			OR (status IN ('terminated', 'interrupted') AND terminated_at IS NOT NULL AND (metered_until IS NULL OR metered_until < terminated_at))
-		) ORDER BY COALESCE(metered_until, ready_at), id`)
+		)`)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +227,7 @@ func (m *Meter) runtimeRows(ctx context.Context) ([]runtimeRow, error) {
 	var list []runtimeRow
 	for rows.Next() {
 		var r runtimeRow
-		if err := rows.Scan(&r.id, &r.tenant, &r.lifecycle, &r.placement, &r.status, &r.egress, &r.size, &r.readyAt, &r.meteredUntil, &r.terminatedAt, &r.egressID); err != nil {
+		if err := rows.Scan(&r.id, &r.tenant, &r.lifecycle, &r.placement, &r.status, &r.size, &r.readyAt, &r.meteredUntil, &r.terminatedAt); err != nil {
 			return nil, err
 		}
 		list = append(list, r)
@@ -278,57 +262,6 @@ func (m *Meter) runtimeEvent(ctx context.Context, r runtimeRow, from, to time.Ti
 	return e, true, nil
 }
 
-// meterEgressIP writes this span's egress IP inside the transaction that meters the box's runtime [from, to] (boxes
-// on the shared egress have none). egress_ip is per account: lock the account's watermark, write only the part
-// after it as one egress_ip event (not multiplied by slots, recorded on this box, at = to), and move the watermark
-// to to. When several dedicated boxes of one account run at once, each minute is recorded only for the box metered
-// first; the part of a later box before the watermark is not recorded (better to under-record than double-record).
-// While the account's dedicated IP is on hold (included in the member's plan on the hosted service, POST
-// /internal/egress-ips/hold): if the hold is still on at the end of this span, nothing is recorded and the
-// watermark still moves, and spans other boxes have yet to meter are not back-filled into the hold period.
-func (m *Meter) meterEgressIP(ctx context.Context, tx *sql.Tx, r runtimeRow, from, to time.Time) error {
-	egressID := r.egressID
-	if egressID == "" {
-		egressID = "default"
-	}
-	if r.egress != "dedicated" {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO egress_ip_meter (tenant_id,resource_id) VALUES ($1,$2) ON CONFLICT (tenant_id,resource_id) DO NOTHING`, r.tenant, egressID); err != nil {
-		return err
-	}
-	var watermark sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT metered_until FROM egress_ip_meter WHERE tenant_id = $1 AND resource_id=$2 FOR UPDATE`, r.tenant, egressID).Scan(&watermark); err != nil {
-		return err
-	}
-	if watermark.Valid && !watermark.Time.Before(to) {
-		return nil // the whole span is before the watermark: another box already metered these minutes
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE egress_ip_meter SET metered_until = $2 WHERE tenant_id = $1 AND resource_id=$3`, r.tenant, to, egressID); err != nil {
-		return err
-	}
-	var held bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM egress_ips WHERE tenant_id = $1 AND resource_id=$3 AND released_at IS NULL AND hold_until >= $2)`,
-		r.tenant, to, egressID).Scan(&held); err != nil {
-		return err
-	}
-	if held {
-		return nil
-	}
-	if watermark.Valid && watermark.Time.After(from) {
-		from = watermark.Time
-	}
-	minutes, ok := RuntimeMinutes(from, to)
-	if !ok {
-		return nil
-	}
-	e, err := m.event(ctx, r.tenant, r.id, KindEgressIP, minutes, to)
-	if err != nil {
-		return err
-	}
-	return m.insert(ctx, tx, e)
-}
-
 // meterRuntime meters a box from the watermark it read up to to: a running box up to the whole minute before now,
 // a finished box up to terminated_at.
 func (m *Meter) meterRuntime(ctx context.Context, r runtimeRow, now time.Time) error {
@@ -344,8 +277,6 @@ func (m *Meter) meterRuntime(ctx context.Context, r runtimeRow, now time.Time) e
 	return m.write(ctx, e, func(tx *sql.Tx) (bool, error) {
 		return advanced(tx.ExecContext(ctx, `UPDATE boxes SET metered_until = $2 WHERE id = $1 AND metered_until IS NOT DISTINCT FROM $3`,
 			r.id, to, r.meteredUntil))
-	}, func(tx *sql.Tx) error {
-		return m.meterEgressIP(ctx, tx, r, from, to)
 	})
 }
 
@@ -357,8 +288,8 @@ func (m *Meter) meterRuntime(ctx context.Context, r runtimeRow, now time.Time) e
 func (m *Meter) MeterUntilFrozen(ctx context.Context, tx *sql.Tx, boxID string) error {
 	var r runtimeRow
 	var frozenAt time.Time
-	if err := tx.QueryRowContext(ctx, `SELECT id, tenant_id, lifecycle, placement_kind, status, egress, size, ready_at, metered_until, frozen_at FROM boxes WHERE id = $1`, boxID).
-		Scan(&r.id, &r.tenant, &r.lifecycle, &r.placement, &r.status, &r.egress, &r.size, &r.readyAt, &r.meteredUntil, &frozenAt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id, tenant_id, lifecycle, placement_kind, status, size, ready_at, metered_until, frozen_at FROM boxes WHERE id = $1`, boxID).
+		Scan(&r.id, &r.tenant, &r.lifecycle, &r.placement, &r.status, &r.size, &r.readyAt, &r.meteredUntil, &frozenAt); err != nil {
 		return err
 	}
 	from := r.from()
@@ -367,9 +298,6 @@ func (m *Meter) MeterUntilFrozen(ctx context.Context, tx *sql.Tx, boxID string) 
 		return err
 	}
 	if err := m.insert(ctx, tx, e); err != nil {
-		return err
-	}
-	if err := m.meterEgressIP(ctx, tx, r, from, frozenAt); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE boxes SET metered_until = $2 WHERE id = $1`, boxID, frozenAt)

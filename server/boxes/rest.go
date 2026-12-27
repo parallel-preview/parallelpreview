@@ -584,7 +584,10 @@ func (a *REST) stopBox(c *gin.Context) {
 		return
 	}
 	out := gin.H{"ok": true, "id": b.ID, "status": StatusTerminated, "note": res.Note(b.ID)}
-	if res.Archived {
+	switch {
+	case res.Resident:
+		out["status"] = PublicStatus(b)
+	case res.Archived:
 		out["status"] = StatusStopping
 		out["keptUntil"] = res.KeptUntil.UTC().Format(time.RFC3339)
 	}
@@ -922,7 +925,9 @@ func (a *REST) startTakeover(c *gin.Context) {
 const maxReturnCheck = 8192
 
 // setResident turns resident on or off (PUT /v1/boxes/:id/resident {"resident": true}): idle rules do not close a resident box (no archiving); it still freezes and is not billed when unused,
-// and wakes when opened or called. For boxes that must stay around without knowing when someone will come, such as a demo box for store reviewers.
+// and wakes when opened or called; after someone presses done checking, sends feedback, closes or clears it, its review keeps waiting for the next person
+// (personClosesReviewSQL, stop.go). For boxes that must stay around without knowing when someone will come, such as a demo box for store reviewers.
+// To stop one, turn resident off first.
 // People who came in with a share link cannot change it (reviewAccessAllowed has no entry for this).
 func (a *REST) setResident(c *gin.Context) {
 	b := a.ownedBox(c)

@@ -167,7 +167,7 @@ func (s *Store) FinishEgressGatewayRetire(ctx context.Context, id string) (torn 
 	if state != GatewayRetiring {
 		return false, 0, ErrGatewayState
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM egress_ips WHERE gateway_id = $1 AND released_at IS NULL`, id).Scan(&inUse); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM egress_ips WHERE gateway_id = $1 AND returned_at IS NULL`, id).Scan(&inUse); err != nil {
 		return false, 0, err
 	}
 	if inUse > 0 {
@@ -199,9 +199,9 @@ func (s *Store) RetiringEgressGatewayIDs(ctx context.Context) (map[string]bool, 
 	return out, rows.Err()
 }
 
-// GatewayAccountCounts returns the number of account IPs on each gateway.
+// GatewayAccountCounts returns the number of account IPs on each gateway (like UsedGatewaySlots, reclaimed ones AWS has not taken back yet count too).
 func (s *Store) GatewayAccountCounts(ctx context.Context) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT gateway_id, COUNT(*) FROM egress_ips WHERE released_at IS NULL AND gateway_id <> '' GROUP BY gateway_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT gateway_id, COUNT(*) FROM egress_ips WHERE returned_at IS NULL AND gateway_id <> '' GROUP BY gateway_id`)
 	if err != nil {
 		return nil, err
 	}

@@ -53,6 +53,10 @@ describe('draft marks', () => {
         const page = fitView('page', { width: 300, height: 400 }, { width: 390, height: 224 });
         expect(page.scale).toBeCloseTo(0.5);
         expect(page.x).toBeCloseTo(120);
+        // On a phone: portrait fills the width, landscape fills the height, both from the top left
+        expect(fitView('page', { width: 600, height: 1400 }, { width: 390, height: 500 }, true)).toMatchObject({ scale: 374 / 600, x: 8, y: 8 });
+        expect(fitView('page', { width: 1300, height: 800 }, { width: 390, height: 500 }, true)).toMatchObject({ scale: 484 / 800, x: 8, y: 8 });
+        expect(fitView('page', { width: 600, height: 1400 }, { width: 800, height: 900 }, true).scale).toBeCloseTo(520 / 600);
         expect(fitView('all', { width: 9000, height: 600 }, { width: 1000, height: 700 })).toMatchObject({ scale: 0.4, x: 24 });
         expect(fitView('all', { width: 500, height: 600 }, { width: 1000, height: 700 }).scale).toBe(0.8);
         expect(fitView('all', { width: 0, height: 0 }, { width: 0, height: 0 })).toEqual({ x: 0, y: 0, scale: 1 });

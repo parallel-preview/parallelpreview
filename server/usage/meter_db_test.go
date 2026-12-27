@@ -423,10 +423,8 @@ func TestUsageEventsFromOtherSchemaChargeOnlyEmployeesAgainstPostgres(t *testing
 	}
 }
 
-// A box with a dedicated egress gets a separate egress_ip event for the same span as its runtime (same minutes, not
-// multiplied by slots), also filled at the moment of freezing; a box on the shared egress has none. A box opened by
-// a regular user still gets credits 0 (the usage_events trigger).
-func TestMeterEgressIPWithRuntimeAgainstPostgres(t *testing.T) {
+// A box with a fixed egress is metered like any other: runtime only, and the freeze fills in runtime only.
+func TestDedicatedBoxIsMeteredLikeAnyOtherAgainstPostgres(t *testing.T) {
 	pool := openTestDB(t)
 	ctx := context.Background()
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
@@ -436,101 +434,41 @@ func TestMeterEgressIPWithRuntimeAgainstPostgres(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	mustExec(`INSERT INTO tenants (id, github_user_id, github_login) VALUES ('t1', 1, 'one'), ('t2', 2, 'two')`)
-	// half slot, dedicated egress, opened by staff: ready 10 minutes ago
-	mustExec(`INSERT INTO boxes (id, tenant_id, status, started_from, lifecycle, placement_kind, size, egress, employee, instance_id, scene_host, box_token, claimed_at, ready_at)
-		VALUES ('dedicated001', 't1', 'ready', 'snapshot', 'spot', 'microvm', 0.5, 'dedicated', true, 'i-d', 'dedicated001.box.test', 'tok1', $1, $1)`, now.Add(-10*time.Minute))
-	// shared egress: runtime only
-	mustExec(`INSERT INTO boxes (id, tenant_id, status, started_from, lifecycle, placement_kind, size, employee, instance_id, scene_host, box_token, claimed_at, ready_at)
-		VALUES ('shared000001', 't1', 'ready', 'snapshot', 'spot', 'microvm', 1, true, 'i-s', 'shared000001.box.test', 'tok2', $1, $1)`, now.Add(-10*time.Minute))
-	// dedicated-egress box opened by a regular user (another account: one account records only once per minute): cost recorded, credits 0
-	mustExec(`INSERT INTO boxes (id, tenant_id, status, started_from, lifecycle, placement_kind, size, egress, instance_id, scene_host, box_token, claimed_at, ready_at)
-		VALUES ('humanded0001', 't2', 'ready', 'snapshot', 'spot', 'microvm', 1, 'dedicated', 'i-h', 'humanded0001.box.test', 'tok3', $1, $1)`, now.Add(-10*time.Minute))
-	rates := SeedRates
-	m := NewMeter(pool, rates, fakeEgress{}, fakeStorage{})
-	m.now = func() time.Time { return now }
-	if err := m.MeterRuntime(ctx); err != nil {
-		t.Fatal(err)
+	mustExec(`INSERT INTO tenants (id, github_user_id, github_login) VALUES ('t1', 1, 'one')`)
+	mustExec(`INSERT INTO egress_ips (allocation_id, tenant_id, public_ip) VALUES ('eipalloc-1', 't1', '203.0.113.9')`)
+	boxes := map[string]string{"dedicatedbox": "dedicated", "sharedbox": ""}
+	for id, egress := range boxes {
+		mustExec(`INSERT INTO boxes (id, tenant_id, status, started_from, lifecycle, placement_kind, size, egress, employee, instance_id, scene_host, box_token, claimed_at, ready_at)
+			VALUES ($1, 't1', 'ready', 'snapshot', 'spot', 'microvm', 0.5, $2, true, 'i-'||$1, $1||'.box.test', 'tok-'||$1, $3, $3)`, id, egress, now.Add(-10*time.Minute))
 	}
-	type ev struct {
-		quantity, cost, credits float64
-	}
-	get := func(box, kind string) (ev, bool) {
-		var e ev
-		err := pool.QueryRow(`SELECT quantity, cost_usd, credits FROM usage_events WHERE box_id = $1 AND kind = $2`, box, kind).Scan(&e.quantity, &e.cost, &e.credits)
-		return e, err == nil
-	}
-	ip, ok := get("dedicated001", KindEgressIP)
-	if !ok || math.Abs(ip.quantity-10) > 1e-6 || math.Abs(ip.cost-10*0.005/60) > 1e-7 || math.Abs(ip.credits-10*0.005/60/0.001) > 1e-3 {
-		t.Fatalf("egress_ip of a dedicated half box: %+v ok=%v", ip, ok)
-	}
-	if rt, ok := get("dedicated001", KindBoxRuntimeMicroVM); !ok || math.Abs(rt.quantity-10) > 1e-6 {
-		t.Fatalf("runtime still written: %+v %v", rt, ok)
-	}
-	if _, ok := get("shared000001", KindEgressIP); ok {
-		t.Fatal("a shared-egress box has no egress_ip event")
-	}
-	if h, ok := get("humanded0001", KindEgressIP); !ok || h.credits != 0 || h.cost <= 0 {
-		t.Fatalf("a person's dedicated box: cost recorded, credits 0: %+v %v", h, ok)
-	}
-	// The freeze transaction fills up to frozen_at: both events together
-	mustExec(`UPDATE boxes SET status = 'frozen', frozen_at = $1 WHERE id = 'dedicated001'`, now.Add(5*time.Minute))
-	tx, err := pool.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.MeterUntilFrozen(ctx, tx, "dedicated001"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	var n int
-	if err := pool.QueryRow(`SELECT count(*) FROM usage_events WHERE box_id = 'dedicated001' AND kind = 'egress_ip'`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("freeze adds the last egress_ip piece: %d %v", n, err)
-	}
-}
-
-// While the account's dedicated IP is on hold (included in the member's plan on the hosted service): a dedicated box
-// still records runtime but not egress_ip; once the hold is over it records as usual.
-func TestMeterSkipsEgressIPWhileHeldAgainstPostgres(t *testing.T) {
-	pool := openTestDB(t)
-	ctx := context.Background()
-	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	mustExec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(q, args...); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	mustExec(`INSERT INTO tenants (id, github_user_id, github_login) VALUES ('t-hold', 11, 'hold')`)
-	mustExec(`INSERT INTO egress_ips (allocation_id, tenant_id, public_ip, hold_until) VALUES ('eipalloc-hold', 't-hold', '203.0.113.9', $1)`, now.Add(time.Hour))
-	mustExec(`INSERT INTO boxes (id, tenant_id, status, started_from, lifecycle, placement_kind, size, egress, employee, instance_id, scene_host, box_token, claimed_at, ready_at)
-		VALUES ('heldbox00001', 't-hold', 'ready', 'snapshot', 'spot', 'microvm', 1, 'dedicated', true, 'i-hb', 'heldbox00001.box.test', 'tokh', $1, $1)`, now.Add(-10*time.Minute))
 	m := NewMeter(pool, SeedRates, fakeEgress{}, fakeStorage{})
 	m.now = func() time.Time { return now }
 	if err := m.MeterRuntime(ctx); err != nil {
 		t.Fatal(err)
 	}
-	count := func(kind string) int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(`SELECT count(*) FROM usage_events WHERE box_id = 'heldbox00001' AND kind = $1`, kind).Scan(&n); err != nil {
+	for id := range boxes {
+		mustExec(`UPDATE boxes SET status = 'frozen', frozen_at = $2 WHERE id = $1`, id, now.Add(5*time.Minute))
+		tx, err := pool.BeginTx(ctx, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n
+		if err := m.MeterUntilFrozen(ctx, tx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if count(KindBoxRuntimeMicroVM) != 1 || count(KindEgressIP) != 0 {
-		t.Fatalf("held: runtime %d, egress_ip %d (want 1, 0)", count(KindBoxRuntimeMicroVM), count(KindEgressIP))
+	usage := func(box string) string {
+		t.Helper()
+		var out string
+		if err := pool.QueryRow(`SELECT string_agg(kind||' '||quantity::float8||' '||credits::float8, ', ' ORDER BY at, kind) FROM usage_events WHERE box_id = $1`, box).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
-	// Hold is over (not extended because the plan ended): the next span is recorded
-	mustExec(`UPDATE egress_ips SET hold_until = $1 WHERE allocation_id = 'eipalloc-hold'`, now.Add(-time.Minute))
-	m.now = func() time.Time { return now.Add(10 * time.Minute) }
-	if err := m.MeterRuntime(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if count(KindBoxRuntimeMicroVM) != 2 || count(KindEgressIP) != 1 {
-		t.Fatalf("after the hold: runtime %d, egress_ip %d (want 2, 1)", count(KindBoxRuntimeMicroVM), count(KindEgressIP))
+	if d, s := usage("dedicatedbox"), usage("sharedbox"); d != s || strings.Count(d, KindBoxRuntimeMicroVM) != 2 || strings.Count(d, ",") != 1 {
+		t.Fatalf("dedicated: %s; shared: %s", d, s)
 	}
 }
 

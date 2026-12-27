@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -93,7 +93,7 @@ func TestPersistScriptsOnARealBox(t *testing.T) {
 	}
 	name := "pt" + strconv.FormatInt(time.Now().UnixNano()%1_000_000, 10)
 	dir := filepath.Join("/persist", name)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir); _ = os.Remove("/persist/.save-" + name + ".lock") })
 	if err := os.MkdirAll(filepath.Join(dir, "profile"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -111,19 +111,8 @@ func TestPersistScriptsOnARealBox(t *testing.T) {
 	srv := httptest.NewServer(s3.handler())
 	defer srv.Close()
 
-	// A program holding a file in the folder open (like Chrome with its profile): on SIGTERM it writes one last entry before exiting
-	holder := exec.Command("python3", "-c", `
-import signal, sys, time
-f = open(sys.argv[1], "a")
-def done(*_):
-    f.write("flushed\n"); f.close(); sys.exit(0)
-signal.signal(signal.SIGTERM, done)
-while True: time.sleep(0.1)
-`, filepath.Join(dir, "profile", "log"))
-	if err := holder.Start(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(300 * time.Millisecond)
+	// A program holding a file in the folder open: on SIGTERM it writes one last entry before exiting, on SIGINT it leaves without writing
+	holder := persistHolder(t, filepath.Join(dir, "profile", "log"), "signal.signal(signal.SIGTERM, flush); signal.signal(signal.SIGINT, leave)")
 
 	save := func(extra map[string]string) map[string]any {
 		env := map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": srv.URL + "/obj1", "PSBX_PERSIST_MAX": "1000000"}
@@ -143,7 +132,7 @@ while True: time.sleep(0.1)
 	// Saving on box stop: stop the program first (its last write must be in the saved content), then pack and upload
 	first := save(map[string]string{"PSBX_PERSIST_QUIESCE": "1", "PSBX_PERSIST_IF_CHANGED": "1", "PSBX_PERSIST_MANIFEST": "old"})
 	if err := holder.Wait(); err != nil {
-		t.Fatalf("the holder must exit on SIGTERM: %v", err)
+		t.Fatalf("the holder must write its last line and exit: %v", err)
 	}
 	if first["sha256"] == nil || first["manifest"] == nil {
 		t.Fatalf("first save: %v", first)
@@ -178,8 +167,8 @@ while True: time.sleep(0.1)
 	if again["unchanged"] != true {
 		t.Fatalf("unchanged folder: %v", again)
 	}
-	if err := holder2.Process.Signal(syscall.Signal(0)); err != nil {
-		t.Fatalf("an unchanged save must not stop programs: %v", err)
+	if !persistRunning(holder2) {
+		t.Fatal("an unchanged save must not stop programs")
 	}
 
 	// Restore: a sha256 mismatch fails and leaves the folder untouched; a match replaces it entirely with the saved copy
@@ -210,5 +199,448 @@ while True: time.sleep(0.1)
 	}
 	if st, err := os.Stat(filepath.Join("/persist", empty)); err != nil || !st.IsDir() {
 		t.Fatalf("an unsaved folder is restored as an empty directory: %v", err)
+	}
+}
+
+// persistHolder starts a program holding file open; setup says how it handles signals and what else it does: flush writes one last entry before leaving, leave leaves without writing,
+// note only records what it got and keeps running. args go after its command line.
+func persistHolder(t *testing.T, file, setup string, args ...string) *exec.Cmd {
+	t.Helper()
+	return persistStart(t, file, exec.Command("python3", append([]string{persistProgram(t, setup), file}, args...)...))
+}
+
+func persistProgram(t *testing.T, setup string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), "holder.py")
+	if err := os.WriteFile(program, []byte(`
+import os, select, signal, subprocess, sys, threading, time
+f = open(sys.argv[1], "a")
+def put(line):
+    with open(sys.argv[1], "a") as out: out.write(line + "\n")
+def flush(*_):
+    put("flushed"); os._exit(0)
+def leave(*_):
+    os._exit(0)
+def note(sig, _):
+    put(signal.Signals(sig).name)
+`+setup+`
+print("up", flush=True)
+while True: time.sleep(0.1)
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return program
+}
+
+func persistStart(t *testing.T, file string, cmd *exec.Cmd) *exec.Cmd {
+	t.Helper()
+	up, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	if _, err := io.ReadFull(up, make([]byte, 3)); err != nil {
+		t.Fatalf("the holder of %s did not start: %v", file, err)
+	}
+	return cmd
+}
+
+// persistBrowser is a program acting like Chromium on Linux: the main process leaves without writing on SIGTERM (a logout); the zygote it starts forks a network process
+// that holds Cookies, with command lines like Chromium's; if they leave first the main process cannot write. The zygote is there from the start, and the main process handles
+// signals only a moment later. onINT is what the main process does on SIGINT, setup what else it does.
+func persistBrowser(t *testing.T, profile, onINT, setup string) *exec.Cmd {
+	t.Helper()
+	return persistBrowserIn(t, "", profile, onINT, setup)
+}
+
+// persistBrowserIn starts it from workdir; wrap is a program wrapped around it.
+func persistBrowserIn(t *testing.T, workdir, profile, onINT, setup string, wrap ...string) *exec.Cmd {
+	t.Helper()
+	if err := os.MkdirAll(profile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cookies := filepath.Join(profile, "Cookies")
+	argv := append(wrap, "python3", persistProgram(t, `
+network = "import sys; f = open(sys.argv[1], 'a'); open(sys.argv[1] + '-open', 'w').close(); sys.stdin.read()"
+zygote = """import subprocess, sys
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], "--type=utility",
+    "--utility-sub-type=network.mojom.NetworkService"], pass_fds=[int(sys.argv[3])]).wait()"""
+gone, alive = os.pipe()
+again = os.path.exists(sys.argv[1] + "-open")
+child = subprocess.Popen([sys.executable, "-c", zygote, network, sys.argv[1], str(alive), "--type=zygote"], stdin=subprocess.PIPE, pass_fds=[alive])
+os.close(alive)
+while not os.path.exists(sys.argv[1] + "-open"): time.sleep(0.01)
+if again: time.sleep(0.15)
+def close(*_):
+    time.sleep(0.3)
+    if select.select([gone], [], [], 0)[0]: leave()
+    flush()
+def answered(*_):
+    tab.wait(); flush()
+def logout(*_):
+    put("logout"); os._exit(0)
+signal.signal(signal.SIGINT, `+onINT+`); signal.signal(signal.SIGTERM, logout)
+`+setup), cookies)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = workdir
+	return persistStart(t, cookies, cmd)
+}
+
+// persistRunning: still running; one that exited and was not reaped yet does not count.
+func persistRunning(cmd *exec.Cmd) bool {
+	b, _ := os.ReadFile("/proc/" + strconv.Itoa(cmd.Process.Pid) + "/stat")
+	_, state, _ := strings.Cut(string(b), ") ")
+	return state != "" && state[0] != 'Z'
+}
+
+func quiesceAndSave(t *testing.T, name string) (map[string]string, time.Duration) {
+	t.Helper()
+	s3 := &persistS3{objs: map[string][]byte{}}
+	srv := httptest.NewServer(s3.handler())
+	defer srv.Close()
+	began := time.Now()
+	out, err := runPersistScript(t, persistSaveScript, map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": srv.URL + "/obj",
+		"PSBX_PERSIST_MAX": "1000000", "PSBX_PERSIST_QUIESCE": "1", "PSBX_PERSIST_IF_CHANGED": "1", "PSBX_PERSIST_MANIFEST": "old"})
+	took := time.Since(began)
+	if err != nil {
+		t.Fatalf("save: %v %s", err, out)
+	}
+	s3.mu.Lock()
+	defer s3.mu.Unlock()
+	return tarNames(t, s3.objs["/obj"]), took
+}
+
+// The half copy a save cut off midway left on the disk is cleared before the next save; other folders' are left alone.
+func TestPersistSaveClearsWhatACutOffSaveLeftOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mine, other := "/persist/.save-"+name+".AbC123", "/persist/.save-"+name+"x.AbC123"
+	for _, d := range []string{mine, other} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(d) })
+		if err := os.WriteFile(d+"/a.tgz", make([]byte, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, _ := quiesceAndSave(t, name)
+	if files["a"] != "1" {
+		t.Fatalf("saved: %v", files)
+	}
+	if left, _ := filepath.Glob("/persist/.save-" + name + ".*"); len(left) != 1 || !strings.HasSuffix(left[0], ".lock") {
+		t.Fatalf("only the lock stays: %v", left)
+	}
+	if _, err := os.Stat(other + "/a.tgz"); err != nil {
+		t.Fatalf("another folder's save is left alone: %v", err)
+	}
+}
+
+func persistScriptFolder(t *testing.T) (name, dir string) {
+	t.Helper()
+	if os.Getenv("PERSIST_SCRIPT_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("PERSIST_SCRIPT_TEST=1 and root needed (the scripts use /persist)")
+	}
+	name = "pi" + strconv.FormatInt(time.Now().UnixNano()%1_000_000_000, 10)
+	dir = filepath.Join("/persist", name)
+	t.Cleanup(func() { _ = os.RemoveAll(dir); _ = os.Remove("/persist/.save-" + name + ".lock") })
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return name, dir
+}
+
+// A Chromium browser is asked to end with SIGINT (it takes SIGTERM as a logout and leaves without writing a fresh sign-in's cookies), sent to its main process only;
+// other programs holding files or working inside get SIGTERM.
+func TestPersistClosesABrowserSoItWritesItsCookiesOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	browser := persistBrowser(t, filepath.Join(dir, "profile"), "close", "")
+	// the main process holds no file in the folder itself; only the network process does
+	linked := persistBrowser(t, filepath.Join(dir, "linked"), "close", "f.close()")
+	// a wrapper working in the folder, like timeout or xvfb-run: if it got SIGTERM first it would pass it to the browser
+	wrapped := persistBrowserIn(t, dir, filepath.Join(dir, "wrapped"), "close", "", "timeout", "600")
+	// --single-process: no network process, the main process holds Cookies itself
+	if err := os.Mkdir(filepath.Join(dir, "single"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	single := persistHolder(t, filepath.Join(dir, "single", "Cookies"), "signal.signal(signal.SIGINT, flush); signal.signal(signal.SIGTERM, leave)", "--single-process")
+	// the folder is the profile itself
+	root := persistBrowser(t, dir, "close", "")
+	// a browser just started: the zygote is there, Cookies not open yet
+	fresh := persistHolder(t, filepath.Join(dir, "fresh"), `
+subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "--type=zygote"], stdin=subprocess.PIPE)
+signal.signal(signal.SIGINT, flush); signal.signal(signal.SIGTERM, leave)`)
+	const term = "signal.signal(signal.SIGTERM, flush); signal.signal(signal.SIGINT, leave)"
+	other := persistHolder(t, filepath.Join(dir, "other"), term)
+	inside := persistHolder(t, filepath.Join(dir, "inside"), "f.close(); os.chdir(os.path.dirname(sys.argv[1])); "+term)
+	// an app embedding Chromium: its network process is started by another program, with no Chromium main process above it
+	if err := os.Mkdir(filepath.Join(dir, "embedded"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	embedded := persistHolder(t, filepath.Join(dir, "embedded", "Cookies"), term, "--type=utility", "--utility-sub-type=network.mojom.NetworkService")
+	// a program reading a browser's Cookies file is not a browser
+	if err := os.Mkdir(filepath.Join(dir, "reader"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reader := persistHolder(t, filepath.Join(dir, "reader", "Cookies"), term)
+	files, took := quiesceAndSave(t, name)
+	for _, p := range []struct {
+		file, says string
+		cmd        *exec.Cmd
+	}{
+		{"profile/Cookies", "the browser writes its cookies before it goes", browser},
+		{"linked/Cookies", "a browser whose main process has no file open here writes its cookies too", linked},
+		{"wrapped/Cookies", "a browser started by a program that works in the folder writes its cookies too", wrapped},
+		{"single/Cookies", "a browser that runs as one process writes its cookies too", single},
+		{"Cookies", "a browser whose profile is the folder itself writes its cookies too", root},
+		{"fresh", "a browser that has not opened its cookies yet is closed as a browser too", fresh},
+		{"other", "a program with a file open gets SIGTERM", other},
+		{"inside", "a program that works in the folder gets SIGTERM", inside},
+		{"embedded/Cookies", "a network process without a browser above it gets SIGTERM", embedded},
+		{"reader/Cookies", "a program that reads a browser's cookies gets SIGTERM", reader},
+	} {
+		if files[p.file] != "flushed\n" {
+			t.Fatalf("%s: %v", p.says, files)
+		}
+		if err := p.cmd.Wait(); err != nil {
+			t.Fatalf("%s: %v", p.says, err)
+		}
+	}
+	if took > 10*time.Second {
+		t.Fatalf("everything exits when asked, nothing is left to wait for: took %s", took)
+	}
+}
+
+// A wrapping script starts the browser again after it left: the new one is closed as a browser too, not logged out; the wrapper stops restarting it on SIGTERM.
+func TestPersistClosesABrowserThatIsStartedAgainOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	outer := persistBrowserIn(t, dir, filepath.Join(dir, "profile"), "lambda *_: (time.sleep(0.05), flush())", "",
+		"bash", "-c", `while :; do "$0" "$@"; done`)
+	files, took := quiesceAndSave(t, name)
+	if got := files["profile/Cookies"]; !strings.HasPrefix(got, "flushed\n") || strings.Contains(got, "logout") {
+		t.Fatalf("every browser is asked to close as a browser: %q", got)
+	}
+	if err := outer.Wait(); err == nil || took > 10*time.Second {
+		t.Fatalf("the script that starts it again is ended: %v after %s", err, took)
+	}
+	left := []string{dir}
+	for end := time.Now().Add(3 * time.Second); len(left) > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the browser it started again is closed too, still there: %v", left)
+		}
+		left = nil
+		links, _ := filepath.Glob("/proc/[0-9]*/cwd")
+		for _, l := range links {
+			if to, _ := os.Readlink(l); to == dir {
+				left = append(left, l)
+			}
+		}
+	}
+}
+
+// A browser working in one folder with its profile in another: saving either closes it as a browser, so the sign-in is written. Browsers unrelated to the folder are left alone.
+func TestPersistClosesABrowserWhoseProfileIsInAnotherFolderOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	_, other := persistScriptFolder(t)
+	browser := persistBrowserIn(t, dir, filepath.Join(other, "profile"), "close", "f.close()")
+	// the same without a zygote or a network process
+	if err := os.Mkdir(filepath.Join(other, "single"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	single := persistHolder(t, filepath.Join(other, "single", "Cookies"),
+		"os.chdir("+strconv.Quote(dir)+"); signal.signal(signal.SIGINT, flush); signal.signal(signal.SIGTERM, leave)", "--single-process")
+	persistBrowser(t, filepath.Join(other, "unrelated"), "close", "")
+	quiesceAndSave(t, name)
+	if b, err := os.ReadFile(filepath.Join(other, "unrelated", "Cookies")); err != nil || len(b) > 0 {
+		t.Fatalf("a browser that has nothing in this folder is not asked to close: %q %v", b, err)
+	}
+	for profile, cmd := range map[string]*exec.Cmd{"profile": browser, "single": single} {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("%s: %v", profile, err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(other, profile, "Cookies")); string(b) != "flushed\n" {
+			t.Fatalf("a browser that works in this folder writes its cookies in the other one (%s): %q", profile, b)
+		}
+	}
+}
+
+// A program keeps creating and deleting files (a browser still loading a page): entries vanishing midway are not errors, and the save still succeeds.
+func TestPersistSavesWhileFilesComeAndGoOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	for i := range 300 {
+		if err := os.WriteFile(filepath.Join(dir, "keep"+strconv.Itoa(i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(stop); <-stopped })
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			cache := filepath.Join(dir, "cache"+strconv.Itoa(i%7))
+			for j := range 10 {
+				_ = os.MkdirAll(filepath.Join(cache, strconv.Itoa(j)), 0o700)
+				_ = os.WriteFile(filepath.Join(cache, strconv.Itoa(j), "f"), nil, 0o600)
+			}
+			_ = os.RemoveAll(cache)
+		}
+	}()
+	s3 := &persistS3{objs: map[string][]byte{}}
+	srv := httptest.NewServer(s3.handler())
+	defer srv.Close()
+	for i := range 20 {
+		out, err := runPersistScript(t, persistSaveScript, map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": srv.URL + "/obj",
+			"PSBX_PERSIST_MAX": "1000000", "PSBX_PERSIST_IF_CHANGED": "1", "PSBX_PERSIST_MANIFEST": "old"})
+		if err != nil {
+			t.Fatalf("save %d: %v %s", i, err, out)
+		}
+	}
+	s3.mu.Lock()
+	defer s3.mu.Unlock()
+	if files := tarNames(t, s3.objs["/obj"]); len(files) < 300 {
+		t.Fatalf("the files that stay are all saved: %d", len(files))
+	}
+}
+
+// The box's find cannot list the folder: fail, rather than save an empty list that would count as unchanged every time and never save again.
+func TestPersistSaveFailsWithoutAListingOnARealBox(t *testing.T) {
+	name, _ := persistScriptFolder(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "find"), []byte("#!/bin/sh\necho 'find: unrecognized: -printf' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runPersistScript(t, persistSaveScript, map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": "http://127.0.0.1:1/obj",
+		"PSBX_PERSIST_MAX": "1000000", "PSBX_PERSIST_IF_CHANGED": "1", "PSBX_PERSIST_MANIFEST": hex.EncodeToString(sha256.New().Sum(nil)),
+		"PATH": bin + ":" + os.Getenv("PATH")})
+	if err == nil {
+		t.Fatalf("a folder that cannot be listed must not count as unchanged: %s", out)
+	}
+}
+
+// A page asks whether to leave and the browser waits for an answer: after 5 seconds its tab is ended, it closes properly and the cookies are still written. Other browsers' tabs are left alone.
+func TestPersistClosesABrowserThatAPageKeepsOpenOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	tab := []string{"-c", "import time; time.sleep(60)", "--type=renderer"}
+	elsewhere := exec.Command("python3", tab...)
+	if err := elsewhere.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = elsewhere.Process.Kill(); _ = elsewhere.Wait() })
+	browser := persistBrowser(t, filepath.Join(dir, "profile"), "answered", `
+tab = subprocess.Popen([sys.executable, "`+strings.Join(tab, `", "`)+`"])
+`)
+	files, took := quiesceAndSave(t, name)
+	if err := browser.Wait(); err != nil || files["profile/Cookies"] != "flushed\n" {
+		t.Fatalf("the browser writes its cookies once the page is gone: %v %v", err, files)
+	}
+	if took < 4*time.Second || took > 15*time.Second {
+		t.Fatalf("a page has 5 seconds before it is closed: took %s", took)
+	}
+	if !persistRunning(elsewhere) {
+		t.Fatal("a page of another browser is left alone")
+	}
+}
+
+// A browser that cannot close (asking the person mid-download) is killed only after the 30-second cookie write has passed, with no second signal in between.
+func TestPersistWaitsForTheCookiesOfABrowserThatStaysOpenOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	t.Parallel()
+	browser := persistBrowser(t, filepath.Join(dir, "profile"), "note", "threading.Timer(30, put, ['written']).start()")
+	files, took := quiesceAndSave(t, name)
+	if browser.Wait() == nil || files["profile/Cookies"] != "SIGINT\nwritten\n" {
+		t.Fatalf("a browser that stays open is killed after it wrote its cookies, and was asked once: %v", files)
+	}
+	if took > 50*time.Second {
+		t.Fatalf("a browser gets 35 seconds before it is killed: took %s", took)
+	}
+}
+
+// A program ignoring SIGTERM is killed after 20 seconds, with no second signal in between.
+func TestPersistEndsProgramsThatDoNotExitOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	t.Parallel()
+	stuck := persistHolder(t, filepath.Join(dir, "stuck"), "signal.signal(signal.SIGTERM, note)")
+	files, took := quiesceAndSave(t, name)
+	if stuck.Wait() == nil || files["stuck"] != "SIGTERM\n" {
+		t.Fatalf("a program that ignores SIGTERM is killed, and was asked once: %v", files)
+	}
+	if took < 18*time.Second || took > 35*time.Second {
+		t.Fatalf("a program gets 20 seconds to exit before it is killed: took %s", took)
+	}
+}
+
+// Two saves at once (stopped again mid-save, or asked to save just as it freezes): the later one waits until the earlier has packed and uploaded, and both copies are complete.
+func TestPersistSavesOneAtATimeOnARealBox(t *testing.T) {
+	if os.Getenv("PERSIST_SCRIPT_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("PERSIST_SCRIPT_TEST=1 and root needed (the scripts use /persist)")
+	}
+	name := "pw" + strconv.FormatInt(time.Now().UnixNano()%1_000_000, 10)
+	dir := filepath.Join("/persist", name)
+	t.Cleanup(func() { _ = os.RemoveAll(dir); _ = os.Remove("/persist/.save-" + name + ".lock") })
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// random data does not compress: packing takes a while, so the second save always runs into the first one's packing
+	raw := make([]byte, 96<<20)
+	_, _ = rand.Read(raw)
+	if err := os.WriteFile(filepath.Join(dir, "blob"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3 := &persistS3{objs: map[string][]byte{}}
+	srv := httptest.NewServer(s3.handler())
+	defer srv.Close()
+	type saved struct {
+		object, out string
+		err         error
+	}
+	save := func(object string) <-chan saved {
+		done := make(chan saved, 1)
+		go func() {
+			out, err := runPersistScript(t, persistSaveScript, map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": srv.URL + object,
+				"PSBX_PERSIST_MAX": "1000000000", "PSBX_PERSIST_QUIESCE": "1", "PSBX_PERSIST_IF_CHANGED": "1", "PSBX_PERSIST_MANIFEST": "old"})
+			done <- saved{object, out, err}
+		}()
+		return done
+	}
+	first := save("/first")
+	for began := time.Now(); ; time.Sleep(5 * time.Millisecond) {
+		if packing, _ := filepath.Glob("/persist/.save-" + name + ".*/a.tgz"); len(packing) == 1 {
+			break
+		}
+		if time.Since(began) > 20*time.Second {
+			t.Fatal("the first save never started packing")
+		}
+	}
+	second := save("/second")
+	for _, ch := range []<-chan saved{first, second} {
+		r := <-ch
+		if r.err != nil {
+			t.Fatalf("save to %s: %v %s", r.object, r.err, r.out)
+		}
+		var v struct {
+			SHA256 string `json:"sha256"`
+		}
+		if err := json.Unmarshal([]byte(r.out), &v); err != nil {
+			t.Fatalf("save output %q: %v", r.out, err)
+		}
+		s3.mu.Lock()
+		body := s3.objs[r.object]
+		s3.mu.Unlock()
+		if sum := sha256.Sum256(body); hex.EncodeToString(sum[:]) != v.SHA256 {
+			t.Fatalf("%s: the upload does not match what the script reported", r.object)
+		}
+		if files := tarNames(t, body); files["blob"] != string(raw) {
+			t.Fatalf("%s: the saved copy is incomplete", r.object)
+		}
 	}
 }

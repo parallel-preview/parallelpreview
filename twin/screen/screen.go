@@ -121,6 +121,11 @@ type Options struct {
 	Env []string
 	// ProfileDir holds one profile folder per open screen; empty is a folder in the system's temp dir.
 	ProfileDir string
+	// MicDir, when set, gives the browser a microphone: a product that records hears a voice clip from this folder on
+	// a loop, zh.wav for a Chinese screen and en.wav for any other. Without it a box has no sound device, so a product
+	// that records only says there is no microphone, and the tester takes that for the product's fault. Asking for the
+	// microphone is allowed at once (a tester cannot press the browser's prompt). There is still no camera.
+	MicDir string
 }
 
 // Screen is one open tester screen. One step at a time.
@@ -237,6 +242,9 @@ func start(o Options, req OpenRequest) (*Screen, error) {
 		"--user-data-dir=" + profile,
 		fmt.Sprintf("--window-size=%d,%d", max(m.Width, 500), max(m.Height, 500)),
 		fmt.Sprintf("--remote-debugging-port=%d", port)}
+	if o.MicDir != "" {
+		args = append(args, micArgs(o.MicDir, req.Lang)...)
+	}
 	if req.Lang != "" {
 		args = append(args, "--lang="+req.Lang, "--accept-lang="+req.Lang)
 	}
@@ -726,4 +734,15 @@ func (s *Screen) markedShot(marks []Mark) ([]byte, error) {
 	defer func() { _, _, _ = s.c.eval(`document.getElementById('__psbx_marks')?.remove()`, 5*time.Second) }()
 	s.c.settle()
 	return s.c.capture()
+}
+
+// micArgs give the browser a fake microphone playing the clip for lang from dir. device-count=0 keeps fake cameras out:
+// only the microphone is faked, and the box still has no camera.
+func micArgs(dir, lang string) []string {
+	voice := "en.wav"
+	if strings.HasPrefix(strings.ToLower(lang), "zh") {
+		voice = "zh.wav"
+	}
+	return []string{"--use-fake-device-for-media-stream=device-count=0", "--use-fake-ui-for-media-stream",
+		"--use-file-for-fake-audio-capture=" + filepath.Join(dir, voice)}
 }

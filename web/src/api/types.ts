@@ -488,7 +488,8 @@ export interface SentReport {
   // replay: the page structure recorded on the product page during in-browser use; the server asks the box to render it as video,
   // filled into video when done; replayVideo is the progress (absent = no rendering needed or already done).
   // videoHasAudio: the video rendered from replay already includes the audio, so no separate audio player is needed.
-  recordings: Array<{ id: string; video?: string; audio?: string; replay?: string; replayVideo?: 'pending' | 'failed'; videoHasAudio?: boolean; durationMs: number; transcript?: Array<{ startMs: number; endMs: number; text: string }> }>;
+  // A transcript line with to: 'product' was said to the product, not to the AI.
+  recordings: Array<{ id: string; video?: string; audio?: string; replay?: string; replayVideo?: 'pending' | 'failed'; videoHasAudio?: boolean; durationMs: number; transcript?: Array<{ startMs: number; endMs: number; text: string; to?: 'product' }> }>;
   files?: Record<string, { url: string; contentType: string }>;
   // Who sent it (recorded by the server on receipt): an account or a visitor
   from?: ReportFrom;

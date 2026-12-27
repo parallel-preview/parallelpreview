@@ -36,7 +36,7 @@ func TestClaimFromBootingToReady(t *testing.T) {
 	if h.Wiring == nil || h.Wiring.Entry != "api" || len(h.Wiring.Services) != 2 || h.Wiring.Services[0].Mode != ModeExternal {
 		t.Errorf("wiring: %+v", h.Wiring)
 	}
-	if strings.Join(h.Features, ",") != "targetport,addr-per-name,scene-ports,link,endpoints,take-over,capture,web-mark,screen-orientation,review-hello,replay-render,exec-strict,exec-user,device-state,shot-wait,shot-tab,device-restart,exec-id,exec-tail,exec-readonly,proc-ready,proc-owner,input-press,replay-render-api,record-tab,ios-park,record-steps,tester-screens" {
+	if strings.Join(h.Features, ",") != "targetport,addr-per-name,scene-ports,link,endpoints,take-over,capture,web-mark,screen-orientation,review-hello,replay-render,exec-strict,exec-user,device-state,shot-wait,shot-tab,device-restart,exec-id,exec-tail,exec-readonly,proc-ready,proc-owner,input-press,replay-render-api,record-tab,ios-park,record-steps,tester-screens,tester-mic" {
 		t.Errorf("health should include features: %v", h.Features)
 	}
 	// Each name resolves to its own address, not the box's IP

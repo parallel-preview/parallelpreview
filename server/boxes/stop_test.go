@@ -255,8 +255,9 @@ func TestStoppedBoxUsedAgainKeepsRunningAgainstPostgres(t *testing.T) {
 	}
 }
 
-// Stopping a frozen box: it is not woken to check /work, the stop is just recorded; resident boxes are archived the same way and the reaper does not wake them.
-func TestStopFrozenResidentBoxAgainstPostgres(t *testing.T) {
+// Stopping a frozen box: it is not woken to check /work, the stop is just recorded and the reaper archives it. A frozen resident box cannot be stopped and
+// stays frozen for the next person; once resident is off it stops.
+func TestStopFrozenBoxAgainstPostgres(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	f, _ := coldHosts(t, h, "h1")
@@ -268,22 +269,37 @@ func TestStopFrozenResidentBoxAgainstPostgres(t *testing.T) {
 	if err := h.svc.Freeze(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	h.sql(`UPDATE boxes SET resident = true WHERE id = $1`, b.ID)
-	cur, _ := h.store.Get(ctx, b.ID)
 	answerUnsavedCheck(h)
-	out, err := h.svc.StopAndArchive(ctx, cur, "stopped via API by test", "claude-code")
-	if err != nil || !out.Archived || len(out.Unsaved) != 0 || !strings.Contains(out.CheckNote, "frozen") {
-		t.Fatalf("stopping a frozen box: %+v %v", out, err)
+	r := NewReaper(h.svc)
+	stop := func(resident bool) StopOutcome {
+		t.Helper()
+		h.sql(`UPDATE boxes SET resident = $2 WHERE id = $1`, b.ID, resident)
+		cur, _ := h.store.Get(ctx, b.ID)
+		out, err := h.svc.StopAndArchive(ctx, cur, "stopped via API by test", "claude-code")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Once(ctx)
+		r.Once(ctx)
+		return out
+	}
+
+	out := stop(true)
+	cur, _ := h.store.Get(ctx, b.ID)
+	if !out.Resident || out.Archived || cur.Status != StatusFrozen || cur.StopRequestedAt != nil {
+		t.Fatalf("a frozen resident box stays as it is: %+v %s %v", out, cur.Status, cur.StopRequestedAt)
+	}
+
+	out = stop(false)
+	if !out.Archived || len(out.Unsaved) != 0 || !strings.Contains(out.CheckNote, "frozen") {
+		t.Fatalf("stopping a frozen box: %+v", out)
 	}
 	if n, _ := unsavedChecks(h); n != 0 {
 		t.Fatalf("a frozen box is not woken to check /work: %d", n)
 	}
-	r := NewReaper(h.svc)
-	r.Once(ctx)
-	r.Once(ctx)
 	cur, _ = h.store.Get(ctx, b.ID)
 	if !cur.Archived() {
-		t.Fatalf("a stopped resident box is archived, not woken: %s %q (calls %v)", cur.Status, cur.StatusReason, f.calls)
+		t.Fatalf("a stopped frozen box is archived, not woken: %s %q (calls %v)", cur.Status, cur.StatusReason, f.calls)
 	}
 }
 

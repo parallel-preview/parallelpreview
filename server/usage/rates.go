@@ -20,9 +20,6 @@ const (
 	KindLogWrite             = "log_write"
 	KindLogStorage           = "log_storage"
 	KindArtifactStorage      = "artifact_storage"
-	// KindEgressIP counts the minutes an account has a box with a dedicated egress IP running, once however many boxes
-	// run at the same time (written with the same span as runtime; frozen time is not counted).
-	KindEgressIP = "egress_ip"
 
 	UnitMinute   = "minute"
 	UnitByte     = "byte"
@@ -37,7 +34,7 @@ type Rates interface {
 func UnitFor(kind string) string {
 	switch kind {
 	case KindBoxRuntimeSpot, KindBoxRuntimeOnDemand, KindBoxRuntimeMicroVM,
-		KindDeviceRuntimeAndroid, KindDeviceRuntimeIOS, KindEgressIP:
+		KindDeviceRuntimeAndroid, KindDeviceRuntimeIOS:
 		return UnitMinute
 	case KindBoxEgress, KindLogWrite:
 		return UnitByte
@@ -83,5 +80,4 @@ var SeedRates = FixedRates{
 	KindBoxRuntimeMicroVM:    0.000483333333333333330000000000,
 	KindDeviceRuntimeAndroid: 0.000916666666666666670000000000,
 	KindDeviceRuntimeIOS:     0.001,
-	KindEgressIP:             0.000083333333333333333333000000,
 }

@@ -16,7 +16,10 @@ export type AppToPage =
   | { psbx: 'review-app'; type: 'replay'; on: boolean }
   // Laser pointer: while on, clicks and touches in the product page only draw and do not operate the product; each
   // stroke goes into the activity log (kind: laser).
-  | { psbx: 'review-app'; type: 'laser'; on: boolean };
+  | { psbx: 'review-app'; type: 'laser'; on: boolean }
+  // Whether the product hears: when off, the product's open microphones receive silence and everything else works as
+  // usual (__psbxReviewHear in reviewTelemetry).
+  | { psbx: 'review-app'; type: 'hear'; on: boolean };
 
 export type PageToApp =
   // Every page load (navigation within the product, refresh) says hello again, and the ParallelPreview page restates

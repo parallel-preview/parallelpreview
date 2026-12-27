@@ -28,10 +28,10 @@ import (
 
 // egress.go — dedicated egress IP (sandbox_start { egress: "dedicated" }, POST /v1/egress-ip/proxy).
 //
-// Each account has its own Elastic IP (allocated on first use; the address stays the same until it is released). Once allocated
-// it is associated one-to-one with a private IP on an egress gateway ENI and stays there; it does not move with boxes. The gateway
-// is an authenticated HTTPS proxy: once the account id and egress credential check out, it connects out using that private IP as
-// the source, so the outside world sees the account's Elastic IP.
+// An account's fixed IP is an Elastic IP (the address stays the same until it is given back to AWS). Once assigned it is associated
+// one-to-one with a private IP on an egress gateway ENI and stays there; it does not move with boxes. The gateway is an authenticated
+// HTTPS proxy: once the account id and egress credential check out, it connects out using that private IP as the source, so the outside
+// world sees the account's Elastic IP.
 //   - Gateway machines are opened by the hosted control plane's gateway pool (RegisterGatewayPool; gateways may also be opened by
 //     hand): their ENIs carry the tags psbx:egress-gateway=<id>, psbx:stage and psbx:egress-endpoint=<domain>:<port>, with private
 //     IPs pre-assigned to capacity. Gateways are found by tag here, and an account gets a free private IP from the lowest-numbered
@@ -45,14 +45,22 @@ import (
 //     hostd routes that slot's outbound TCP into its own transparent proxy and CONNECTs out through the gateway; UDP is blocked.
 //     Several dedicated boxes of the same account can use the same IP at the same time. Restoring on another host does the same
 //     PUT (hostd blocks egress until then); the IP never moves. Only hosts with egressProxy are used; EC2 boxes are not supported.
-//   - Each gateway sync reports per-account proxy usage, recorded as the time the IP was last used (last_used_at).
-//   - Idle release: an IP whose account has no dedicated box and no proxy traffic for longer than egressIdleRelease
-//     (EGRESS_IP_IDLE_RELEASE_DAYS), and that is not held (POST /internal/egress-ips/hold, used by the cloud edition for plans
-//     that include the IP), is released to AWS by the sweep. No egress_ip minutes are metered while held (usage/meter.go).
-//   - Legacy rows: an earlier per-box scheme (a secondary private IP on the host ENI, SNAT, the Elastic IP bound to it and moved
-//     with the box) is no longer used. IPs still bound to a box that way (egress_ips.box_id set, gateway_id empty) are moved to a
-//     gateway by the sweep after that box ends, and the host's private IP is returned; boxes still running on such an old host are
-//     left as they are.
+//   - Fixed IPs are only ever assigned by the operator's backend: default, the one a plan includes, through POST /v1/egress-ips with a
+//     token whose claims say the plan was checked (fixedIp, Principal.FixedIP); others the member bought through POST /internal/egress-ips.
+//     Starting a box, PUT egress, the proxy, the person's own sign-in and API key only use one the account already has
+//     (selectEgressResource), and are refused without one. A server with no such backend assigns none.
+//   - When the IP was last used (last_used_at): whenever it is wanted (assigned, a box started or attached, a proxy URL fetched), when a box
+//     leaves it, and proxy usage brought back by gateway syncs.
+//   - Idle release: an IP with no dedicated box that has not ended, last used and its last box ended longer than egressIdleRelease ago
+//     (EGRESS_IP_IDLE_RELEASE_DAYS), and not held (POST /internal/egress-ips/hold, for plans that include it), is taken back from the
+//     account by the sweep and given back to AWS. A bought one follows its paid-up date: past it the gateway stops passing it
+//     (GatewayEgressIPs) and it cannot be picked (selectEgressResource); boxes already on it start, run and stop as usual with only their
+//     outbound connections held; it is given back if not renewed within paidEgressGrace.
+//     When an archived box is restored after its IP was given back, it takes the account's current one, or the ordinary egress when the
+//     account has none (connectEgress).
+//   - The scheme before 2026/12 (a secondary private IP on the host ENI per box, SNAT, the Elastic IP bound to it and moved between hosts) is
+//     gone. IPs still bound to a box that way (egress_ips.box_id set, gateway_id empty) are moved to a gateway by the sweep after that box
+//     ends, and the host's private IP is returned; boxes still running on such an old host are left as they are.
 
 const (
 	EgressDedicated = "dedicated"
@@ -401,14 +409,41 @@ func (s *Service) TenantEgressIP(ctx context.Context, tenantID string) (*EgressI
 	return e, err
 }
 
-// EnsureEgressIP returns the account's dedicated IP, allocating one and attaching it to a gateway if needed. An address left by a crash
-// mid-allocation (has the account tag, not in the table) is claimed back first instead of allocating another.
-func (s *Service) EnsureEgressIP(ctx context.Context, tenantID string) (*EgressIP, error) {
-	return s.EnsureEgressResource(ctx, tenantID, "default", "")
-}
+// EnsureEgressResource returns this fixed IP of the account, assigning one in region if missing (empty is the region control runs in) and
+// attaching it to a gateway. An address left by a crash mid-allocation (has the account tag, not in the table) is claimed back first
+// instead of allocating another. Whether one may be assigned is checked by the caller (ensureEgressResource, the internal endpoint).
 func (s *Service) EnsureEgressResource(ctx context.Context, tenantID, resourceID, region string) (*EgressIP, error) {
-	e, err := s.allocateEgressResource(ctx, tenantID, resourceID, region)
-	if err != nil {
+	return s.ensureEgressUntil(ctx, tenantID, resourceID, region, time.Time{})
+}
+
+// ensureEgressUntil is EnsureEgressResource; a non-zero paidUntil marks one a member bought, and its paid-up date is recorded before it is used.
+func (s *Service) ensureEgressUntil(ctx context.Context, tenantID, resourceID, region string, paidUntil time.Time) (*EgressIP, error) {
+	for range 2 { // the one the account had was taken back this very moment: assign again; a freshly assigned one is not taken back
+		e, err := s.allocateEgressResource(ctx, tenantID, resourceID, region)
+		if err != nil {
+			return nil, err
+		}
+		if !paidUntil.IsZero() {
+			if e, err = s.store.HoldEgressIP(ctx, e.AllocationID, paidUntil, true); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		if e, err = s.useEgressIP(ctx, e); err != nil || e != nil {
+			return e, err
+		}
+	}
+	return nil, errEgressIPJustReleased
+}
+
+// errEgressIPJustReleased: the account's IP was taken back just as one was wanted; calling again is enough.
+var errEgressIPJustReleased = userErr(503, "the account's fixed IP was given back a moment ago; try again")
+
+// useEgressIP is wanting this fixed IP now: records that it is used (so it is not taken back for a while) and attaches it to a gateway if needed. One already taken back from the account returns nil,
+// the same as the account not having it.
+func (s *Service) useEgressIP(ctx context.Context, e *EgressIP) (*EgressIP, error) {
+	if ok, err := s.store.UseEgressIP(ctx, e.AllocationID); err != nil || !ok {
 		return nil, err
 	}
 	if e.GatewayID != "" && e.AssociationID != "" {
@@ -419,9 +454,11 @@ func (s *Service) EnsureEgressResource(ctx context.Context, tenantID, resourceID
 	return s.attachToGateway(ctx, e.AllocationID)
 }
 
-func (s *Service) allocateEgressIP(ctx context.Context, tenantID string) (*EgressIP, error) {
-	return s.allocateEgressResource(ctx, tenantID, "default", "")
+// pastPaidPeriod: a fixed IP a member bought is past its paid-up date: the gateway does not pass it, and boxes using it are not moved to another address. The address is still kept for them (paidEgressGrace) and works again once renewed.
+func (s *Service) pastPaidPeriod(e *EgressIP) bool {
+	return e.Managed && (e.HoldUntil == nil || !e.HoldUntil.After(s.now()))
 }
+
 func (s *Service) allocateEgressResource(ctx context.Context, tenantID, resourceID, region string) (*EgressIP, error) {
 	if !egressResourceIDPattern.MatchString(resourceID) {
 		return nil, userErr(400, "invalid fixed IP resource id")
@@ -458,10 +495,18 @@ func (s *Service) allocateEgressResource(ctx context.Context, tenantID, resource
 				matches = aws.ToString(tag.Value) == resourceID
 			}
 		}
-		if matches && a.AllocationId != nil && a.PublicIp != nil {
-			e = &EgressIP{Region: region, AllocationID: *a.AllocationId, TenantID: tenantID, ResourceID: resourceID, PublicIP: *a.PublicIp}
-			break
+		if !matches || a.AllocationId == nil || a.PublicIp == nil {
+			continue
 		}
+		known, err := s.store.EgressIPByAllocation(ctx, *a.AllocationId)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		if known != nil && known.ReleasedAt != nil {
+			continue // taken back: AWS still lists it for a few seconds before and after it is given back
+		}
+		e = &EgressIP{Region: region, AllocationID: *a.AllocationId, TenantID: tenantID, ResourceID: resourceID, PublicIP: *a.PublicIp}
+		break
 	}
 	if e == nil {
 		out, err := s.egress.api.AllocateAddress(ctx, &ec2.AllocateAddressInput{Domain: ec2types.DomainTypeVpc, NetworkBorderGroup: aws.String(region), TagSpecifications: []ec2types.TagSpecification{{
@@ -475,7 +520,7 @@ func (s *Service) allocateEgressResource(ctx context.Context, tenantID, resource
 		}}}, egressRegion(region))
 		if err != nil {
 			if awsCode(err) == "AddressLimitExceeded" {
-				log.Printf("[egress] AllocateAddress for %s: %v", tenantID, err)
+				log.Printf("[egress-ips] ALERT no Elastic IP left in %s for tenant %s: %v", region, tenantID, err)
 				return nil, userErr(503, "no dedicated egress IP can be allocated right now; try again later")
 			}
 			return nil, fmt.Errorf("allocate the account's egress IP: %w", err)
@@ -487,21 +532,20 @@ func (s *Service) allocateEgressResource(ctx context.Context, tenantID, resource
 	if err != nil {
 		return nil, err
 	}
-	if !inserted {
-		// Another task allocated one for this account at the same time: use theirs and release ours (only if freshly allocated; a
-		// claimed-back one is the same address)
-		cur, err := s.TenantEgressResource(ctx, tenantID, resourceID)
-		if err != nil {
-			return nil, err
-		}
-		if cur != nil && cur.AllocationID != e.AllocationID {
-			if _, rerr := s.egress.api.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(e.AllocationID)}, egressRegion(e.Region)); rerr != nil {
-				log.Printf("[egress] release the extra address %s of %s: %v", e.AllocationID, tenantID, rerr)
-			}
-		}
-		return cur, nil
+	cur, err := s.TenantEgressResource(ctx, tenantID, resourceID)
+	if err != nil {
+		return nil, err
 	}
-	return s.TenantEgressResource(ctx, tenantID, resourceID)
+	if !inserted && (cur == nil || cur.AllocationID != e.AllocationID) {
+		// Another task assigned one for this account at the same time: use theirs and release ours (not when the one claimed back is theirs)
+		if _, rerr := s.egress.api.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(e.AllocationID)}, egressRegion(e.Region)); rerr != nil {
+			log.Printf("[egress] release the extra address %s of %s: %v", e.AllocationID, tenantID, rerr)
+		}
+	}
+	if cur == nil {
+		return nil, errEgressIPJustReleased
+	}
+	return cur, nil
 }
 
 // attachToGateway attaches the dedicated IP to a free private IP on a gateway (the caller holds this allocation's lock). If already
@@ -648,9 +692,9 @@ func credentialSHA256(c string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// EgressProxyFor is POST /v1/egress-ip/proxy: allocates a dedicated IP and attaches it to a gateway if the account has none, and returns
-// the proxy URL. Repeated calls for the same account return the same one;
-// rotate issues a new credential (the old one stops working at the gateway's next sync, and open connections are dropped).
+// EgressProxyFor is POST /v1/egress-ip/proxy: attaches the account's fixed IP to a gateway and returns the proxy URL. Repeated calls for
+// the same account return the same one; rotate issues a new credential (the old one stops working at the gateway's next sync, and open
+// connections are dropped).
 func (s *Service) EgressProxyFor(ctx context.Context, tenantID string, rotate bool) (*EgressProxy, error) {
 	return s.EgressProxyForResource(ctx, tenantID, "default", rotate)
 }
@@ -661,7 +705,7 @@ func (s *Service) EgressProxyForResource(ctx context.Context, tenantID, resource
 	if len(s.egress.secret) == 0 {
 		return nil, userErr(503, "the egress proxy is not available on this control plane")
 	}
-	e, err := s.EnsureEgressResource(ctx, tenantID, resourceID, "")
+	e, err := s.selectEgressResource(ctx, tenantID, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -675,25 +719,19 @@ func (s *Service) EgressProxyForAllocation(ctx context.Context, tenantID, alloca
 	if err != nil {
 		return nil, err
 	}
-	if e.TenantID != tenantID || e.ReleasedAt != nil {
-		return nil, userErr(409, "the assigned fixed IP is no longer available")
-	}
-	if e.GatewayID == "" || e.AssociationID == "" {
-		unlock := s.egress.lock(e.AllocationID)
-		e, err = s.attachToGateway(ctx, e.AllocationID)
-		unlock()
-		if err != nil {
+	if e.TenantID == tenantID {
+		if e, err = s.useEgressIP(ctx, e); err != nil {
 			return nil, err
 		}
+		if e != nil {
+			return s.proxyForAllocatedIP(ctx, e, rotate)
+		}
 	}
-	return s.proxyForAllocatedIP(ctx, e, rotate)
+	return nil, userErr(409, "the assigned fixed IP is no longer available")
 }
 func (s *Service) proxyForAllocatedIP(ctx context.Context, e *EgressIP, rotate bool) (*EgressProxy, error) {
 	tenantID := e.TenantID
 	var err error
-	if e.Managed && (e.HoldUntil == nil || !e.HoldUntil.After(s.now())) {
-		return nil, userErr(409, "the selected fixed IP entitlement has expired")
-	}
 	if rotate || e.ProxyGeneration == 0 {
 		if e, err = s.store.NextProxyGeneration(ctx, e.AllocationID, rotate); err != nil {
 			return nil, err
@@ -805,10 +843,8 @@ func (s *Service) GatewaySync(ctx context.Context, gatewayID string, usage []Gat
 	return out, nil
 }
 
-// HoldEgressIP is POST /internal/egress-ips/hold: the account's dedicated IP is not released as idle and no egress_ip minutes are metered
-// before until
-// (used by the cloud edition for plans that include the IP; its member service extends the hold when it rechecks eligibility). Returns
-// 404 if the account has no dedicated IP.
+// HoldEgressIP is POST /internal/egress-ips/hold: the fixed IP of a member whose plan includes it is not reclaimed as idle before until.
+// The operator's billing side extends it when it rechecks eligibility every hour. Returns 404 if the account has no fixed IP.
 func (s *Service) HoldEgressIP(ctx context.Context, tenantID string, until time.Time) (*EgressIP, error) {
 	return s.HoldEgressResource(ctx, tenantID, "default", until)
 }
@@ -818,46 +854,62 @@ func (s *Service) HoldEgressResource(ctx context.Context, tenantID, resourceID s
 		return nil, err
 	}
 	if e == nil {
-		return nil, userErr(404, "tenant %s has no dedicated egress IP; POST /v1/egress-ip/proxy first", tenantID)
+		return nil, userErr(404, "tenant %s has no fixed IP %q", tenantID, normalizedEgressID(resourceID))
 	}
-	if err := s.store.HoldEgressIP(ctx, e.AllocationID, until); err != nil {
-		return nil, err
-	}
-	return s.store.EgressIPByAllocation(ctx, e.AllocationID)
+	return s.store.HoldEgressIP(ctx, e.AllocationID, until, false)
+}
+
+// ProvisionEgressResource is POST /internal/egress-ips: the operator assigns a member a fixed IP they bought (how many and until when is checked by the operator's billing),
+// usable until the paid-up until; one already assigned is the same address, and only until changes.
+func (s *Service) ProvisionEgressResource(ctx context.Context, tenantID, resourceID, region string, until time.Time) (*EgressIP, error) {
+	return s.ensureEgressUntil(ctx, tenantID, resourceID, region, until)
 }
 
 // ---- Boxes ---------------------------------------------------------------------------------------------------------
 
-// ReleaseTenantEgressIP releases the account's dedicated IP to AWS (DELETE /v1/egress-ip): a later request gets a different address,
-// and the egress credential stops working.
-// Not released while the account still has a dedicated box that has not ended.
-func (s *Service) ReleaseTenantEgressIP(ctx context.Context, tenantID string) (*EgressIP, error) {
-	e, err := s.TenantEgressIP(ctx, tenantID)
+// ReleaseTenantEgressResource gives this fixed IP of the account back to AWS (DELETE /v1/egress-ip is default, DELETE /v1/egress-ips/{id}):
+// one assigned later is a different address, and the egress credential stops working. Not while a box that has not ended uses it; nil if the account has none.
+func (s *Service) ReleaseTenantEgressResource(ctx context.Context, tenantID, resourceID string) (*EgressIP, error) {
+	e, err := s.TenantEgressResource(ctx, tenantID, resourceID)
 	if err != nil || e == nil {
 		return nil, err
 	}
 	if s.egress == nil {
 		return nil, s.egressUnavailable()
 	}
-	unlock := s.egress.lock(e.AllocationID)
-	defer unlock()
-	if box, err := s.store.ActiveDedicatedBox(ctx, tenantID); err != nil {
+	if box, err := s.store.ActiveDedicatedBox(ctx, tenantID, normalizedEgressID(resourceID)); err != nil {
 		return nil, err
 	} else if box != "" {
-		return nil, userErr(409, "the dedicated egress IP %s is in use by box %s; stop the account's dedicated boxes or switch them to shared egress first", e.PublicIP, box)
+		return nil, userErr(409, "the fixed IP %s is in use by box %s; stop the boxes that use it, or switch them to shared egress (PUT /v1/boxes/{id}/egress), first", e.PublicIP, box)
 	}
-	if err := s.releaseAddress(ctx, e); err != nil {
-		return nil, err
-	}
-	log.Printf("[egress] tenant %s: released %s (%s)", tenantID, e.PublicIP, e.AllocationID)
-	return e, nil
+	return e, s.releaseEgressIP(ctx, e)
 }
 
-// releaseAddress releases the Elastic IP to AWS: anything it is still associated with (a gateway, or a host under the legacy scheme) is
-// disassociated first so ReleaseAddress does not return InUse.
-// The table records released_at (the gateway's next sync no longer gets this account, so the credential stops working).
-func (s *Service) releaseAddress(ctx context.Context, e *EgressIP) error {
-	if out, err := s.egress.api.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{AllocationIds: []string{e.AllocationID}}, egressRegion(e.Region)); err == nil {
+// releaseEgressIP takes the fixed IP back from its account (the gateway's next sync no longer gets this account, so the credential stops working), then gives it back to AWS; a failed return is retried by the sweep.
+func (s *Service) releaseEgressIP(ctx context.Context, e *EgressIP) error {
+	if ok, err := s.store.ReleaseEgressIP(ctx, e.AllocationID); err != nil || !ok {
+		return err
+	}
+	log.Printf("[egress] tenant %s: released %s (%s)", e.TenantID, e.PublicIP, e.AllocationID)
+	if err := s.returnEgressIP(ctx, e); err != nil {
+		log.Printf("[egress] %s (%s) is not back with AWS yet, the sweep tries again: %v", e.PublicIP, e.AllocationID, err)
+	}
+	return nil
+}
+
+// returnEgressIP gives an Elastic IP already taken back from its account to AWS: anything it is still associated with (a gateway, or a
+// host under the old scheme) is disassociated first so ReleaseAddress does not return InUse. One AWS cannot find is still released once
+// (a freshly allocated one may not show yet): not found again, or no permission (control's permissions follow the address's tags, which
+// are gone with it), means it is already back.
+func (s *Service) returnEgressIP(ctx context.Context, e *EgressIP) error {
+	unlock := s.egress.lock(e.AllocationID)
+	defer unlock()
+	out, err := s.egress.api.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{AllocationIds: []string{e.AllocationID}}, egressRegion(e.Region))
+	gone := awsCode(err) == "InvalidAllocationID.NotFound"
+	if err != nil && !gone {
+		return fmt.Errorf("look up egress IP %s: %w", e.PublicIP, err)
+	}
+	if !gone {
 		for _, a := range out.Addresses {
 			if a.AssociationId != nil {
 				if _, err := s.egress.api.DisassociateAddress(ctx, &ec2.DisassociateAddressInput{AssociationId: a.AssociationId}, egressRegion(e.Region)); err != nil && awsCode(err) != "InvalidAssociationID.NotFound" {
@@ -865,20 +917,20 @@ func (s *Service) releaseAddress(ctx context.Context, e *EgressIP) error {
 				}
 			}
 		}
-	} else if awsCode(err) != "InvalidAllocationID.NotFound" {
-		return fmt.Errorf("look up egress IP %s: %w", e.PublicIP, err)
 	}
-	if _, err := s.egress.api.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(e.AllocationID)}, egressRegion(e.Region)); err != nil && awsCode(err) != "InvalidAllocationID.NotFound" {
-		return fmt.Errorf("release egress IP %s: %w", e.PublicIP, err)
+	if _, err := s.egress.api.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: aws.String(e.AllocationID)}, egressRegion(e.Region)); err != nil {
+		if code := awsCode(err); code != "InvalidAllocationID.NotFound" && !(gone && code == "UnauthorizedOperation") {
+			return fmt.Errorf("release egress IP %s: %w", e.PublicIP, err)
+		}
 	}
 	if e.GatewayID == "" && e.ENIID != "" && e.PrivateIP != "" {
 		s.unassignPrivateIP(ctx, e.Region, e.ENIID, e.PrivateIP) // assigned on the host ENI by the legacy scheme
 	}
-	return s.store.MarkEgressIPReleased(ctx, e.AllocationID)
+	return s.store.MarkEgressIPReturned(ctx, e.AllocationID)
 }
 
-// prepareEgress prepares a dedicated box start: the account's dedicated IP (allocated if missing) is attached to a gateway and the egress
-// credential is issued.
+// prepareEgress prepares a dedicated box start: the account's fixed IP is attached to a gateway and the egress credential issued; refused
+// when the account has no fixed IP.
 func (s *Service) prepareEgress(ctx context.Context, tenantID, resourceID string) error {
 	if s.egress == nil {
 		return s.egressUnavailable()
@@ -950,15 +1002,11 @@ func (s *Service) applyEgress(ctx context.Context, b *Box) error {
 	if err := s.store.SetBoxEgressApplied(ctx, b.ID, where); err != nil {
 		return err
 	}
-	if err := s.store.TouchEgressResource(ctx, b.TenantID, normalizedEgressID(b.EgressID)); err != nil {
-		log.Printf("[egress] touch the egress IP of %s: %v", b.TenantID, err)
-	}
 	log.Printf("[egress] box %s exits from %s via the egress gateway (host %s)", b.ID, p.PublicIP, h.HostID)
 	return nil
 }
 
-// releaseEgress runs when a box ends (stopped, interrupted or reaped): records when the IP was last used; an IP bound to this box by
-// the legacy scheme is moved to a gateway.
+// releaseEgress runs when a box ends (stopped, interrupted or reaped): an IP bound to this box by the old scheme is moved to a gateway.
 func (s *Service) releaseEgress(ctx context.Context, b *Box) {
 	if s.egress == nil || b.TenantID == "" {
 		return
@@ -970,11 +1018,6 @@ func (s *Service) releaseEgress(ctx context.Context, b *Box) {
 	if err != nil || e == nil {
 		return
 	}
-	if b.Egress == EgressDedicated {
-		if err := s.store.TouchEgressResource(ctx, b.TenantID, normalizedEgressID(b.EgressID)); err != nil {
-			log.Printf("[egress] touch the egress IP of %s: %v", b.TenantID, err)
-		}
-	}
 	if e.GatewayID == "" && e.BoxID == b.ID {
 		unlock := s.egress.lock(e.AllocationID)
 		defer unlock()
@@ -985,16 +1028,15 @@ func (s *Service) releaseEgress(ctx context.Context, b *Box) {
 }
 
 // SweepEgress is one step of the sweep:
-//   - dedicated IPs bound by the legacy scheme to boxes that have ended (or no longer exist) and not yet on a gateway are moved there
+//   - fixed IPs bound by the old scheme to boxes that have ended (or no longer exist) and not yet on a gateway are moved there
 //     (the host's private IP is returned);
 //   - IPs on gateways are checked against AWS once: if the Elastic IP is not on the recorded private IP (gateway machine replaced,
 //     changed by hand), it is re-attached;
-//   - IPs idle too long are released to AWS (ReleaseIdleEgressIPs).
+//   - IPs idle too long are taken back from their accounts (ReleaseIdleEgressIPs), and those taken back are given back to AWS.
 func (s *Service) SweepEgress(ctx context.Context) {
 	if s.egress == nil {
 		return
 	}
-	defer s.ReleaseIdleEgressIPs(ctx)
 	movable, err := s.store.LegacyEgressIPsToMove(ctx)
 	if err != nil {
 		log.Printf("[egress] legacy egress IPs: %v", err)
@@ -1008,10 +1050,13 @@ func (s *Service) SweepEgress(ctx context.Context) {
 		}
 	}
 	s.reconcileGatewayIPs(ctx)
+	s.ReleaseIdleEgressIPs(ctx)
+	s.returnEgressIPs(ctx)
 }
 
-// reconcileGatewayIPs checks that dedicated IPs on gateways are still associated with the recorded private IP in AWS and re-attaches them
-// if not.
+// reconcileGatewayIPs checks that fixed IPs on gateways are still associated with the recorded private IP in AWS and re-attaches them if
+// not; one associated but not yet recorded (the response was lost the moment it was bound, or control was shut down) is recorded, so the
+// gateway gets this account.
 func (s *Service) reconcileGatewayIPs(ctx context.Context) {
 	list, err := s.store.GatewayBoundEgressIPs(ctx)
 	if err != nil || len(list) == 0 {
@@ -1034,22 +1079,33 @@ func (s *Service) reconcileRegionGatewayIPs(ctx context.Context, region string, 
 	for _, e := range list {
 		ids = append(ids, e.AllocationID)
 	}
-	out, err := s.egress.api.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{AllocationIds: ids}, egressRegion(region))
-	if err != nil {
-		log.Printf("[egress] reconcile gateway egress IPs: %v", err)
-		return
-	}
-	where := map[string]string{}
-	for _, a := range out.Addresses {
-		if a.AssociationId != nil {
-			where[aws.ToString(a.AllocationId)] = aws.ToString(a.NetworkInterfaceId) + "/" + aws.ToString(a.PrivateIpAddress)
+	where := map[string]string{}               // addresses AWS lists → what they are bound to (empty when not bound)
+	for part := range slices.Chunk(ids, 200) { // one EC2 filter takes at most 200 values
+		// by filter, not by id: when one named id does not exist AWS fails the whole call, and none of the others can be matched
+		out, err := s.egress.api.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{Filters: []ec2types.Filter{{Name: aws.String("allocation-id"), Values: part}}}, egressRegion(region))
+		if err != nil {
+			log.Printf("[egress] reconcile gateway egress IPs: %v", err)
+			return
+		}
+		for _, a := range out.Addresses {
+			at := ""
+			if a.AssociationId != nil {
+				at = aws.ToString(a.NetworkInterfaceId) + "/" + aws.ToString(a.PrivateIpAddress)
+			}
+			where[aws.ToString(a.AllocationId)] = at
 		}
 	}
 	for _, e := range list {
-		if where[e.AllocationID] == e.ENIID+"/"+e.PrivateIP {
+		at, listed := where[e.AllocationID]
+		if !listed {
+			// freshly assigned: AWS's list sometimes takes a few seconds to show it
+			log.Printf("%s AWS does not list %s (%s) of %s; leaving it for the next round", s.egressSweepLine(e.CreatedAt), e.PublicIP, e.AllocationID, e.TenantID)
 			continue
 		}
-		log.Printf("[egress] %s of %s is not on gateway %s %s (AWS: %q); attaching it again", e.PublicIP, e.TenantID, e.GatewayID, e.PrivateIP, where[e.AllocationID])
+		if at == e.ENIID+"/"+e.PrivateIP && e.AssociationID != "" {
+			continue
+		}
+		log.Printf("[egress] %s of %s is not on gateway %s %s (AWS: %q, association %q); attaching it again", e.PublicIP, e.TenantID, e.GatewayID, e.PrivateIP, at, e.AssociationID)
 		unlock := s.egress.lock(e.AllocationID)
 		if err := s.store.SetGatewayAssociation(ctx, e.AllocationID, ""); err == nil {
 			if _, err := s.attachToGateway(ctx, e.AllocationID); err != nil {
@@ -1060,39 +1116,47 @@ func (s *Service) reconcileRegionGatewayIPs(ctx context.Context, region string, 
 	}
 }
 
-// ReleaseIdleEgressIPs releases dedicated IPs idle too long to AWS and records released_at (the row is kept as a billing record; same as
-// DELETE /v1/egress-ip):
-// the account has no dedicated box that has not ended, the IP was last used (by a box or proxy traffic) before egressIdleRelease, and
-// it is not held.
-// Runs only in the sweep (leader). Each IP is re-checked as idle under its lock.
+// ReleaseIdleEgressIPs takes fixed IPs idle too long back from their accounts, as DELETE /v1/egress-ip does (the row is kept as a billing
+// record); which count as idle is in Store.ReleaseIdleEgressIPs. Runs only in the sweep (leader).
 func (s *Service) ReleaseIdleEgressIPs(ctx context.Context) {
 	if s.egress == nil || s.egressIdleRelease <= 0 {
 		return
 	}
-	before := s.now().Add(-s.egressIdleRelease)
-	idle, err := s.store.IdleEgressIPs(ctx, before, s.now())
+	idle, err := s.store.ReleaseIdleEgressIPs(ctx, s.now().Add(-s.egressIdleRelease), s.now())
 	if err != nil {
 		log.Printf("[egress] idle egress IPs: %v", err)
 		return
 	}
 	for _, e := range idle {
-		if err := s.releaseIdleEgressIP(ctx, e, before); err != nil {
-			log.Printf("[egress] release idle egress IP %s (%s) of %s: %v", e.PublicIP, e.AllocationID, e.TenantID, err)
+		why := "nothing used it for " + humanDuration(s.egressIdleRelease)
+		if e.Managed {
+			why = "it was paid for until " + humanDuration(paidEgressGrace) + " ago"
 		}
+		log.Printf("[egress] tenant %s: released %s (%s), %s", e.TenantID, e.PublicIP, e.AllocationID, why)
 	}
 }
 
-func (s *Service) releaseIdleEgressIP(ctx context.Context, e *EgressIP, before time.Time) error {
-	unlock := s.egress.lock(e.AllocationID)
-	defer unlock()
-	if still, err := s.store.EgressIPStillIdle(ctx, e.AllocationID, before, s.now()); err != nil || !still {
-		return err
+// egressSweepLine starts the line the sweep writes again every round: stuck for longer than egressStuckAfter since since does not fix itself, so it says "[egress-ips] ALERT",
+// which an alert on the logs can watch for: someone has to look.
+func (s *Service) egressSweepLine(since time.Time) string {
+	if s.now().Sub(since) > egressStuckAfter {
+		return "[egress-ips] ALERT"
 	}
-	if err := s.releaseAddress(ctx, e); err != nil {
-		return err
+	return "[egress]"
+}
+
+// returnEgressIPs gives fixed IPs taken back from their accounts back to AWS: those taken back this round, and earlier ones that failed (AWS throttling, control shut down midway).
+func (s *Service) returnEgressIPs(ctx context.Context) {
+	list, err := s.store.EgressIPsToReturn(ctx)
+	if err != nil {
+		log.Printf("[egress] egress IPs to return: %v", err)
+		return
 	}
-	log.Printf("[egress] tenant %s: released %s (%s), no box or proxy traffic used it for %s", e.TenantID, e.PublicIP, e.AllocationID, humanDuration(s.egressIdleRelease))
-	return nil
+	for _, e := range list {
+		if err := s.returnEgressIP(ctx, e); err != nil {
+			log.Printf("%s return %s (%s) to AWS, the next sweep tries again: %v", s.egressSweepLine(*e.ReleasedAt), e.PublicIP, e.AllocationID, err)
+		}
+	}
 }
 
 // ensureEgress checks before each operation that dedicated egress is connected on the box's current host: a box restored on another host
@@ -1108,7 +1172,7 @@ func (s *Service) ensureEgress(ctx context.Context, b *Box) error {
 	if host != "" && host == egressPlacement(b) {
 		return nil
 	}
-	if err := s.applyEgress(ctx, b); err != nil {
+	if err := s.connectEgress(ctx, b); err != nil {
 		var ue *UserError
 		if errors.As(err, &ue) {
 			return err
@@ -1128,20 +1192,14 @@ func (s *Service) SetBoxEgressResource(ctx context.Context, b *Box, mode, resour
 	if !egressResourceIDPattern.MatchString(resourceID) {
 		return nil, userErr(400, "invalid fixed IP resource id")
 	}
-	changed := normalizedEgressID(b.EgressID) != resourceID
-	if changed {
-		if _, err := s.EgressProxyForResource(ctx, b.TenantID, resourceID, false); err != nil {
-			return nil, err
-		}
-	}
 	egress, err := CleanEgress(mode)
 	if err != nil {
 		return nil, userErr(400, "%v", err)
 	}
-	if err := s.ready(ctx, b); err != nil {
+	if err := s.awake(ctx, b); err != nil {
 		return nil, err
 	}
-	if egress == b.Egress && !changed {
+	if egress == b.Egress && normalizedEgressID(b.EgressID) == resourceID {
 		if egress == EgressDedicated {
 			if err := s.applyEgress(ctx, b); err != nil {
 				return nil, err
@@ -1149,8 +1207,14 @@ func (s *Service) SetBoxEgressResource(ctx context.Context, b *Box, mode, resour
 		}
 		return b, nil
 	}
+	if b.Egress == EgressDedicated {
+		// the box is moving off it: the one it used counts as unused only from now
+		if _, err := s.store.UseEgressIP(ctx, b.EgressAllocationID); err != nil {
+			return nil, err
+		}
+	}
 	if egress == EgressDedicated {
-		if err := s.prepareEgress(ctx, b.TenantID, normalizedEgressID(b.EgressID)); err != nil {
+		if err := s.prepareEgress(ctx, b.TenantID, resourceID); err != nil {
 			return nil, err
 		}
 		assigned, err := s.TenantEgressResource(ctx, b.TenantID, resourceID)
@@ -1175,22 +1239,32 @@ func (s *Service) SetBoxEgressResource(ctx context.Context, b *Box, mode, resour
 		}
 		return b, nil
 	}
+	if err := s.useSharedEgress(ctx, b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// useSharedEgress moves a box to the ordinary egress (its host's address): a box on a host has hostd remove its fixed egress first.
+func (s *Service) useSharedEgress(ctx context.Context, b *Box) error {
 	if b.PlacementKind == PlacementMicroVM && s.microvm != nil {
-		if t, err := s.microvm.HostOf(ctx, b); err == nil {
-			if err := s.microvm.client.ClearEgress(ctx, t, b.ID); err != nil && !errors.Is(err, placement.ErrNotFound) {
-				return nil, fmt.Errorf("switch box %s back to shared egress: %w", b.ID, err)
-			}
+		t, err := s.microvm.HostOf(ctx, b)
+		if err == nil {
+			err = s.microvm.client.ClearEgress(ctx, t, b.ID)
+		}
+		// a host or box already gone needs nothing removed; any other error (including not finding its host) stops here: the host has not let it out, so the table must not record it on the ordinary egress first
+		if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, placement.ErrNotFound) {
+			return fmt.Errorf("switch box %s back to shared egress: %w", b.ID, err)
 		}
 	}
 	if err := s.store.SetBoxEgress(ctx, b.ID, ""); err != nil {
-		return nil, err
+		return err
 	}
 	b.Egress = ""
 	if s.egress != nil {
 		_ = s.store.ClearBoxEgressApplied(ctx, b.ID)
-		_ = s.store.TouchEgressResource(ctx, b.TenantID, normalizedEgressID(b.EgressID))
 	}
-	return b, nil
+	return nil
 }
 
 // AdoptEgressIP records an Elastic IP transferred into this AWS account (cross-account transfer) as a tenant's dedicated IP
@@ -1260,16 +1334,16 @@ func (s *Service) ReleaseEgressForTenant(ctx context.Context, tenantID string) e
 	}
 	var errs []error
 	for _, e := range list {
-		if err := s.releaseAddress(ctx, e); err != nil {
+		if err := s.releaseEgressIP(ctx, e); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// BoxEgressView is this box's egress as returned by sandbox_status and sandbox_start: shared is the host's IP; dedicated is the
-// account's dedicated IP;
-// pending means it is not yet connected to a gateway (restored on another host and not yet reconnected; outbound connections are blocked).
+// BoxEgressView is this box's egress as returned by sandbox_status and sandbox_start: shared is the host's IP; dedicated is the account's
+// fixed IP; pending means its outbound connections are held right now: not yet connected to a gateway (restored on another host and not yet
+// reconnected), or a bought fixed IP past its paid-up date.
 type BoxEgressView struct {
 	Mode     string `json:"mode"`
 	PublicIP string `json:"publicIp,omitempty"`
@@ -1283,9 +1357,7 @@ func (s *Service) EgressStatus(ctx context.Context, b *Box) *BoxEgressView {
 	}
 	v := &BoxEgressView{Mode: EgressDedicated}
 	if cur, _ := s.store.EgressIPByAllocation(ctx, b.EgressAllocationID); cur != nil && cur.TenantID == b.TenantID {
-		if cur.ReleasedAt != nil {
-			v.Pending = true
-		}
+		v.Pending = cur.ReleasedAt != nil || s.pastPaidPeriod(cur)
 		v.PublicIP = cur.PublicIP
 	}
 	if Final(b.Status) {

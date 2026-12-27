@@ -21,6 +21,10 @@ LimitNOFILE=65536
 # With mixed, the dev servers, docker compose and watchers the box owner started with sandbox_exec background
 # would die with it, silently: after boxd restarts the claim and wiring are still there, but scene URLs start returning 502.
 KillMode=process
+# OOMPolicy=continue: the box's commands (Chrome tabs, builds) all run in boxd's cgroup. When memory runs out and the
+# kernel kills one of them, boxd keeps running: systemd's default (stop) would stop boxd too, the box would not answer
+# for several seconds, and every command and browser connection would drop with it.
+OOMPolicy=continue
 TimeoutStopSec=30
 
 [Install]

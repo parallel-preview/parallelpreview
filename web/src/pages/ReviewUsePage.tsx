@@ -8,6 +8,8 @@ import { Button } from '../shell';
 import { BoxPageBar } from '../components/boxes/BoxPageBar';
 import { ReportEditor } from '../shell';
 import { ReviewControls } from '../shell';
+import { ReviewTalkSwitch } from '../components/boxes/ReviewTalkSwitch';
+import { useReviewTalk } from '../lib/reviewTalk';
 import { useReviewLaser } from '../shell';
 import { ScreenInputButtons, TakeoverBody } from '../components/takeover/TakeoverParts';
 import { hasTouch } from '../lib/platform';
@@ -113,6 +115,7 @@ function WebReview({ box, token, url, surface }: { box: BoxSummary; token: strin
   const [laserOn, setLaserOn] = useState(false);
   useEffect(() => surface.watchLaser((available) => { setLaserReady(available); if (!available) setLaserOn(false); }), [surface]);
   const toggleLaser = () => { const next = !laserOn; setLaserOn(next); surface.laser(next); };
+  const talk = useReviewTalk(surface, recorder, laserOn || !!report);
   useEffect(() => surface.watchPageEvents?.((event) => {
     logPageEvent(event, box.id, box.review?.id, recording.current?.elapsed());
     if (event.kind === 'terminated') setNotice({ kind: 'reloaded' });
@@ -135,7 +138,7 @@ function WebReview({ box, token, url, surface }: { box: BoxSummary; token: strin
     let awake = warm;
     void (warm ? Promise.resolve() : wakeFirst(() => cancelled)).then(() => { awake = true; return cancelled ? undefined : surface.open(element, url); }).then(async () => {
       if (cancelled) return;
-      const value = await startReviewRecording(surface.source(), reviewRecordingOptions(token, draftKey, box.review?.id, box.name), setStatus);
+      const value = await startReviewRecording(talk.source(surface.source()), reviewRecordingOptions(token, draftKey, box.review?.id, box.name), setStatus);
       // The person left right as recording started (discarded, left the page): nothing has been recorded yet, so drop it without saving.
       if (cancelled) { await value.stop({ discard: true }); return; }
       recording.current = value; setRecorder(value); setError('');
@@ -153,7 +156,7 @@ function WebReview({ box, token, url, surface }: { box: BoxSummary; token: strin
       const current = recording.current;
       if (!finishingRef.current) logReviewStop(box, 'web', stopReason(mounted.current, startedWith, depsNow.current, currentPath()), current?.elapsed());
       if (current) { surface.beforeStop(); void current.stop().then(() => joinSegments(draftKey, [...saved.current, current.id], `box=${box.id}`)).catch(() => {}); }
-      // Not closed: hidden and kept, so re-entering the same review finds it where it was (reviewWarm).
+      // Leaving: the app hides and keeps it, a browser closes it once the last batch is in (park in reviewSurface).
       surface.park();
     };
   }, [surface, box.id, box.review?.id, draftKey, url, attempt]);
@@ -187,7 +190,7 @@ function WebReview({ box, token, url, surface }: { box: BoxSummary; token: strin
   const resume = () => {
     if (!opened.current || away.current || reporting.current || recording.current || pausing.current || resuming.current || finishingRef.current || document.visibilityState === 'hidden') return;
     resuming.current = true;
-    void startReviewRecording(surface.source(), reviewRecordingOptions(latest.current.token, draftKey, box.review?.id, box.name), setStatus).then(async (value) => {
+    void startReviewRecording(talk.source(surface.source()), reviewRecordingOptions(latest.current.token, draftKey, box.review?.id, box.name), setStatus).then(async (value) => {
       if (!opened.current || finishingRef.current) { await value.stop({ discard: true }).catch(() => {}); return; }
       recording.current = value; setRecorder(value);
     }).catch((reason) => {
@@ -240,7 +243,9 @@ function WebReview({ box, token, url, surface }: { box: BoxSummary; token: strin
     </div>}
     {notice?.kind === 'reloaded' && <p role="status" className="border-t border-border bg-card px-3 py-2 text-xs leading-5" data-testid="review-page-reloaded">{t('reviewPageReloaded')}</p>}
     {/* Waking and not yet recording: the line below says recording starts once awake, and the left button is "Leave" (nothing recorded, no need to discard). Hosts that don't understand waiting behave as before */}
-    <ReviewControls recorder={recorder} stop={() => void end()} discard={() => void end({ discard: true })} report={() => void capture()} status={status} error={error} busy={finishing} beforeMs={beforeMs}
+    {/* Talking to the product puts the laser pointer away: while it is on, the product can't be operated */}
+    {talk.shown && <ReviewTalkSwitch to={talk.to} listening={talk.listening} pick={(to) => { if (to === 'product' && laserOn) toggleLaser(); talk.pick(to); }} />}
+    <ReviewControls className={talk.shown ? 'border-t-0' : undefined} recorder={recorder} stop={() => void end()} discard={() => void end({ discard: true })} report={() => void capture()} status={status} error={error} busy={finishing} beforeMs={beforeMs}
       laser={laserReady ? { on: laserOn, toggle: toggleLaser } : undefined} idleHint={t('reviewUseIdleHint')} waiting={!recorder && (awake.wait || awake.error) ? t('reviewWakeNotRecording') : undefined} />
     {report && <ReportEditor image={report.image} source={report.source} draftKey={draftKey} reviewId={box.review?.id} recorder={recorder} onClose={closeReport} />}
   </div>;
@@ -402,7 +407,7 @@ export function ReviewUsePage({ box, token }: { box: BoxSummary; token: string }
   const { t } = useTranslation();
   // Open the product only once per review; reloading box data doesn't reopen it or interrupt recording. One already preloaded by the list or box page is used directly (reviewWarm).
   const surface = useMemo(() => claimReviewSurface(box), [box.id, box.review?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Having the Use it page open counts as in use (list refreshes don't affect it); on leaving, the takeover is handed back and the product page stays hidden for next time (closed if it's a different review).
+  // Having the Use it page open counts as in use (list refreshes don't affect it); on leaving it is handed back (releaseReviewSurface).
   useEffect(() => {
     holdReviewSurface(surface);
     return () => releaseReviewSurface(surface);

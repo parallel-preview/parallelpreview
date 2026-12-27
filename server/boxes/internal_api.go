@@ -54,6 +54,7 @@ func (a *InternalAPI) Register(r gin.IRouter) {
 	r.POST("/internal/api-keys/verify", a.verifyKey)
 	r.POST("/internal/egress-ips/adopt", a.adoptEgressIP)
 	r.POST("/internal/egress-ips/hold", a.holdEgressIP)
+	r.POST("/internal/egress-ips", a.provisionEgressIP)
 	// Egress gateway (egressgw): reports proxy usage and pulls the accounts attached to it.
 	r.POST("/v1/internal/egress-gateways/:id/sync", a.egressGatewaySync)
 	a.registerFeedback(r)

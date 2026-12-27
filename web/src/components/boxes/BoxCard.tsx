@@ -31,14 +31,17 @@ import { stageSteps } from '../../lib/designs';
 // others get no buttons. The list only shows waiting ones and never passes it.
 export type BoxCardOutcome = 'reported' | 'superseded' | 'done' | 'returned' | 'closed';
 
-interface Props {
+interface CardProps {
   box: BoxSummary;
   outcome?: BoxCardOutcome;
   onSeeReport?: () => void;
-  token: string;
   /** The AI asked someone to take over and nobody has yet: the status reads "AI is waiting for you" */
   aiWaiting?: boolean;
   now: number;
+}
+
+interface CardActions {
+  token: string;
   busy: boolean;
   onOpen: () => void;
   onUse: () => void;
@@ -46,7 +49,13 @@ interface Props {
   onStop: () => void;
 }
 
-export function BoxCard({ box, outcome, onSeeReport, token, aiWaiting = false, now, busy, onOpen, onUse, onTakeOver, onStop }: Props) {
+// example: an example shown to signed-out visitors (components/boxes/GuestExamples.tsx). Tagged "Example" beside the name; not a real box, with no buttons and nothing to open.
+type Props = CardProps & (CardActions | { example: true });
+
+export function BoxCard(props: Props) {
+  const { box, outcome, onSeeReport, aiWaiting = false, now } = props;
+  const actions = 'example' in props ? null : props;
+  const example = !actions;
   const { t } = useTranslation();
   const kind = waitingKind(box);
   const shot = box.review?.shotUrl || '';
@@ -62,9 +71,10 @@ export function BoxCard({ box, outcome, onSeeReport, token, aiWaiting = false, n
       data-box-id={box.id}
       data-waiting={kind || undefined}
       data-layout={portrait ? 'portrait' : 'landscape'}
+      data-example={example || undefined}
     >
-      <button type="button" onClick={onOpen} aria-label={`${t('boxesOpen')} ${boxTitle(box, box.id)}`}
-        className="absolute inset-0 rounded-[12px] outline-none focus-visible:ring-2 focus-visible:ring-ring" data-testid="box-card-open" />
+      {actions && <button type="button" onClick={actions.onOpen} aria-label={`${t('boxesOpen')} ${boxTitle(box, box.id)}`}
+        className="absolute inset-0 rounded-[12px] outline-none focus-visible:ring-2 focus-visible:ring-ring" data-testid="box-card-open" />}
       {!outcome && kind === 'review' && shot ? (
         <div
           className={`pointer-events-none w-[28%] max-w-[150px] shrink-0 self-start overflow-hidden rounded-[10px] bg-muted ${portrait ? '' : 'aspect-[8/5]'}`}
@@ -78,14 +88,14 @@ export function BoxCard({ box, outcome, onSeeReport, token, aiWaiting = false, n
             onLoad={(e) => setImagePortrait(e.currentTarget.naturalHeight > e.currentTarget.naturalWidth)}
           />
         </div>
-      ) : showScreen ? (
+      ) : actions && showScreen ? (
         <div
           className={`pointer-events-none w-[28%] max-w-[150px] shrink-0 self-start ${portrait ? 'aspect-[390/844]' : 'aspect-[8/5]'}`}
           data-testid="box-live-screen"
         >
           <BoxLiveScreen
             boxId={box.id}
-            token={token}
+            token={actions.token}
             live={box.status === 'ready' || box.status === 'takeover'}
             scale="thumbnail"
             fps={0.5}
@@ -97,7 +107,10 @@ export function BoxCard({ box, outcome, onSeeReport, token, aiWaiting = false, n
         </div>
       ) : null}
       <div className="pointer-events-none flex min-w-0 flex-1 flex-col gap-1">
-        <span className="font-heading text-[15px] font-medium" data-testid="box-name">{boxTitle(box, box.id)}</span>
+        <div className="flex flex-wrap items-center gap-x-2">
+          <span className="font-heading text-[15px] font-medium" data-testid="box-name">{boxTitle(box, box.id)}</span>
+          {example && <span className="shrink-0 rounded-full border border-border px-2 py-[1px] text-[11px] text-muted-foreground" data-testid="box-example-tag">{t('boxesExampleTag')}</span>}
+        </div>
         {box.goal && (
           <div className="line-clamp-2 text-[13px] text-muted-foreground" data-testid="box-goal">
             {box.goal}
@@ -128,11 +141,11 @@ export function BoxCard({ box, outcome, onSeeReport, token, aiWaiting = false, n
             <Button variant="outline" size="sm" className="min-w-0 flex-1" onClick={onSeeReport} data-testid="box-see-report">{t('boxSeeMyReport')}</Button>
           </div>
         )}
-        {!outcome && (
+        {!outcome && actions && (
         <div className="pointer-events-auto relative mt-auto flex max-w-xs items-center gap-2 pt-2" data-testid="box-actions">
-          <Button variant="outline" size="sm" className="shrink-0" disabled={busy} onClick={onStop}
+          <Button variant="outline" size="sm" className="shrink-0" disabled={actions.busy} onClick={actions.onStop}
             aria-label={`${t('boxesStop')} ${boxTitle(box, box.id)}`} data-testid="box-close">{t('close')}</Button>
-          <Button className="min-w-0 flex-1" size="sm" disabled={busy} onClick={kind === 'review' ? onUse : onTakeOver} data-testid="box-primary">
+          <Button className="min-w-0 flex-1" size="sm" disabled={actions.busy} onClick={kind === 'review' ? actions.onUse : actions.onTakeOver} data-testid="box-primary">
             {t(kind === 'review' ? 'boxesUseAsUser' : 'boxesTakeover')}
           </Button>
         </div>

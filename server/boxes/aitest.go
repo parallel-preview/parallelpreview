@@ -41,6 +41,9 @@ func (s *Service) runAITest(ctx context.Context, b *Box, t twin.Test) ([]twin.St
 	if !slices.Contains(b.BoxdFeatures, FeatureTesterScreens) {
 		return nil, nil, errNoTesterScreens
 	}
+	if slices.Contains(b.BoxdFeatures, FeatureTesterMic) {
+		t.Brief += "\n\n" + twin.MicNote
+	}
 	ctx, cancel := context.WithTimeout(ctx, twin.Timeout)
 	defer cancel()
 	slot := testerSlot(b.ID)

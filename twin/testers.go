@@ -61,6 +61,11 @@ func People(ctx context.Context, client ai.Client, member, language, goal, what 
 	return out.People, nil
 }
 
+// MicNote goes after a Brief when the screen's browser has a fake microphone (screen.Options.MicDir). The tester sees
+// it while using the version and when writing its points: the sound the product picks up is not its own voice, a level
+// that moves and a transcript with words are what working looks like.
+const MicNote = `When the product uses the microphone, it picks up a recorded voice saying a short test sentence over and over. You cannot choose its words and you cannot hear any sound yourself: go by what the screen shows.`
+
 // TesterPrompt is an AI tester's Who and Brief for a Test.
 func TesterPrompt(p Persona) (who, brief string) {
 	return fmt.Sprintf("Who you are: %s\n%s", p.Title, p.Who),

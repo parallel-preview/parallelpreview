@@ -12,11 +12,14 @@ import (
 // egress_store.go — the egress_ips table (migrations 086, 101, 121): an account's fixed egress IP, which private IP on which
 // egress gateway it is attached to, the egress credential generation, and how long it is held; box_egress (migration 121)
 // records which host a dedicated box's fixed egress is attached on.
-// last_used_at is the last time it was used (a box attached, a box ended, the gateway reported proxy traffic); IPs idle too
-// long are released back to AWS by the reaper (ReleaseIdleEgressIPs).
+// last_used_at is the last time it was used (wanted, a box left it, the gateway reported proxy traffic); IPs idle too long are
+// taken back by the reaper and given back to AWS (ReleaseIdleEgressIPs).
+// Taking it back from the account (released_at) and giving it back to AWS (returned_at, core migration 002) are two steps: taking back
+// is one UPDATE on the same row "wanting it" (UseEgressIP) changes, so when both come at once only one wins; a failed return to AWS is
+// retried the next round.
 
 // EgressIP is one fixed egress IP (Elastic IP) of an account. GatewayID, ENIID and PrivateIP are where it sits on the gateway
-// (AssociationID is the binding). An empty GatewayID marks a legacy row not yet moved to a gateway: then ENIID and PrivateIP
+// (AssociationID is the binding). An empty GatewayID marks an old row not yet moved to a gateway: then ENIID and PrivateIP
 // are a secondary private IP assigned for the box on the host's ENI, and BoxID and Placement are the bound box.
 type EgressIP struct {
 	Region          string
@@ -104,9 +107,10 @@ func (s *Store) InsertEgressIP(ctx context.Context, e *EgressIP) (bool, error) {
 	return n == 1, err
 }
 
-// UsedGatewaySlots returns the gateway private IPs already handed out ("<gateway>/<private IP>").
+// UsedGatewaySlots returns the gateway private IPs already handed out ("<gateway>/<private IP>"). Ones taken back but not yet given
+// back to AWS count too: that Elastic IP is still bound there.
 func (s *Store) UsedGatewaySlots(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT gateway_id, private_ip FROM egress_ips WHERE released_at IS NULL AND gateway_id <> ''`)
+	rows, err := s.db.QueryContext(ctx, `SELECT gateway_id, private_ip FROM egress_ips WHERE returned_at IS NULL AND gateway_id <> ''`)
 	if err != nil {
 		return nil, err
 	}
@@ -216,23 +220,33 @@ func (s *Store) RecordProxyUse(ctx context.Context, gatewayID, tenantID string, 
 	return err
 }
 
-// TouchEgressIP records that the account's fixed IP is used now (a dedicated box attached, ended, or switched back to shared
-// egress).
-func (s *Store) TouchEgressIP(ctx context.Context, tenantID string) error {
-	return s.TouchEgressResource(ctx, tenantID, "default")
+// UseEgressIP records that this fixed IP is used now, so idleness counts from this moment; false if it was already taken back.
+func (s *Store) UseEgressIP(ctx context.Context, allocationID string) (bool, error) {
+	return changed(s.db.ExecContext(ctx, `UPDATE egress_ips SET last_used_at = now() WHERE allocation_id = $1 AND released_at IS NULL`, allocationID))
 }
-func (s *Store) TouchEgressResource(ctx context.Context, tenantID, resourceID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE egress_ips SET last_used_at = now() WHERE tenant_id = $1 AND resource_id=$2 AND released_at IS NULL`, tenantID, resourceID)
+
+// changed: whether the statement changed a row.
+func changed(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// HoldEgressIP keeps this IP until until (not reclaimed as idle before it) and returns the changed row; paid records it as one a member bought (managed):
+// until is its paid-up date, after which it cannot be used. One already given back to AWS returns ErrNotFound.
+func (s *Store) HoldEgressIP(ctx context.Context, allocationID string, until time.Time, paid bool) (*EgressIP, error) {
+	return scanEgressIP(s.db.QueryRowContext(ctx, `UPDATE egress_ips SET hold_until = $2, managed = managed OR $3, updated_at = now()
+		WHERE allocation_id = $1 AND released_at IS NULL RETURNING `+egressCols, allocationID, until, paid))
+}
+
+// PinBoxEgress records that the box now uses this fixed IP of the account.
+func (s *Store) PinBoxEgress(ctx context.Context, boxID, allocationID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET egress_allocation_id = $2 WHERE id = $1`, boxID, allocationID)
 	return err
 }
 
-// HoldEgressIP sets this IP's hold to until (until then it is not reclaimed as idle and no egress_ip minutes are recorded).
-func (s *Store) HoldEgressIP(ctx context.Context, allocationID string, until time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE egress_ips SET hold_until = $2, updated_at = now() WHERE allocation_id = $1 AND released_at IS NULL`, allocationID, until)
-	return err
-}
-
-// ActiveDedicatedBox returns one of the account's dedicated boxes that has not ended (empty string if none).
 // RunningDedicatedBoxes returns the account's awake (ready, takeover) dedicated boxes: after egress credentials rotate, the new
 // ones must be handed to their hostd.
 func (s *Store) RunningDedicatedBoxes(ctx context.Context, tenantID string) ([]string, error) {
@@ -252,36 +266,50 @@ func (s *Store) RunningDedicatedBoxes(ctx context.Context, tenantID string) ([]s
 	return ids, rows.Err()
 }
 
-func (s *Store) ActiveDedicatedBox(ctx context.Context, tenantID string) (string, error) {
+// ActiveDedicatedBox returns one box of the account using this fixed IP that has not ended (empty string if none).
+func (s *Store) ActiveDedicatedBox(ctx context.Context, tenantID, resourceID string) (string, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM boxes WHERE tenant_id = $1 AND egress_id='default' AND egress = 'dedicated' AND status IN `+activeBoxStatuses+` ORDER BY created_at LIMIT 1`, tenantID).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM boxes WHERE tenant_id = $1 AND egress_id = $2 AND egress = 'dedicated' AND status IN `+activeBoxStatuses+` ORDER BY created_at LIMIT 1`, tenantID, resourceID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return id, err
 }
 
-// idleEgressWhere is the idle condition: not released, last used before $before, not within a hold ($now), and the account
-// has no dedicated box that has not ended.
-const idleEgressWhere = `released_at IS NULL AND last_used_at < $1 AND (hold_until IS NULL OR hold_until <= $2)
-	AND NOT EXISTS (SELECT 1 FROM boxes b WHERE b.tenant_id = egress_ips.tenant_id AND b.egress = 'dedicated' AND b.egress_id=egress_ips.resource_id AND b.status IN ` + activeBoxStatuses + `)
-	AND (box_id IS NULL OR NOT EXISTS (SELECT 1 FROM boxes b WHERE b.id = egress_ips.box_id AND b.status IN ` + activeBoxStatuses + `))`
+// paidEgressGrace: how long a fixed IP a member bought is kept after its paid-up date: unusable meanwhile, and the same address if renewed.
+// It matches how long the operator's billing retries a failed renewal, so a member whose retry succeeds gets the old address back.
+const paidEgressGrace = 16 * 24 * time.Hour
 
-// IdleEgressIPs returns idle fixed IPs (the reaper releases them back to AWS).
-func (s *Store) IdleEgressIPs(ctx context.Context, before, now time.Time) ([]*EgressIP, error) {
-	return scanEgressIPs(s.db.QueryContext(ctx, `SELECT `+egressCols+` FROM egress_ips WHERE `+idleEgressWhere+` ORDER BY last_used_at`, before, now))
+// egressStuckAfter: taken back but not given back to AWS, or assigned but not yet listed by AWS, for longer than this needs someone to
+// look (egressSweepLine). It normally takes one round.
+const egressStuckAfter = time.Hour
+
+// ReleaseIdleEgressIPs takes idle fixed IPs back from their accounts and returns those taken back:
+//   - the account's own: last used before before and not within a hold; one a member bought (managed): paidEgressGrace past its paid-up date (hold_until);
+//   - every box that used it ended before before (stopped, archived, interrupted, machine gone too).
+func (s *Store) ReleaseIdleEgressIPs(ctx context.Context, before, now time.Time) ([]*EgressIP, error) {
+	return scanEgressIPs(s.db.QueryContext(ctx, `UPDATE egress_ips SET released_at = now(), box_id = NULL, updated_at = now()
+		WHERE released_at IS NULL
+			AND CASE WHEN managed THEN COALESCE(hold_until, last_used_at) < $3 ELSE last_used_at < $1 AND (hold_until IS NULL OR hold_until <= $2) END
+			AND NOT EXISTS (SELECT 1 FROM boxes b WHERE b.tenant_id = egress_ips.tenant_id AND b.egress = 'dedicated' AND b.egress_id = egress_ips.resource_id
+				AND (b.status IN `+activeBoxStatuses+` OR b.terminated_at >= $1))
+			AND (box_id IS NULL OR NOT EXISTS (SELECT 1 FROM boxes b WHERE b.id = egress_ips.box_id AND b.status IN `+activeBoxStatuses+`))
+		RETURNING `+egressCols, before, now, now.Add(-paidEgressGrace)))
 }
 
-// EgressIPStillIdle: this fixed IP is still idle (rechecked under the lock before release).
-func (s *Store) EgressIPStillIdle(ctx context.Context, allocationID string, before, now time.Time) (bool, error) {
-	var idle bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM egress_ips WHERE `+idleEgressWhere+` AND allocation_id = $3)`, before, now, allocationID).Scan(&idle)
-	return idle, err
+// ReleaseEgressIP takes this fixed IP back from its account (the account gives it back, account deletion); false if already taken back.
+func (s *Store) ReleaseEgressIP(ctx context.Context, allocationID string) (bool, error) {
+	return changed(s.db.ExecContext(ctx, `UPDATE egress_ips SET released_at = now(), box_id = NULL, updated_at = now() WHERE allocation_id = $1 AND released_at IS NULL`, allocationID))
 }
 
-// MarkEgressIPReleased records that this IP was released back to AWS (after ReleaseAddress succeeds).
-func (s *Store) MarkEgressIPReleased(ctx context.Context, allocationID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE egress_ips SET released_at = now(), box_id = NULL, updated_at = now() WHERE allocation_id = $1 AND released_at IS NULL`, allocationID)
+// EgressIPsToReturn returns fixed IPs taken back from their accounts and not yet given back to AWS.
+func (s *Store) EgressIPsToReturn(ctx context.Context) ([]*EgressIP, error) {
+	return scanEgressIPs(s.db.QueryContext(ctx, `SELECT `+egressCols+` FROM egress_ips WHERE released_at IS NOT NULL AND returned_at IS NULL ORDER BY released_at`))
+}
+
+// MarkEgressIPReturned records that this IP was given back to AWS (after ReleaseAddress succeeds).
+func (s *Store) MarkEgressIPReturned(ctx context.Context, allocationID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE egress_ips SET returned_at = now(), updated_at = now() WHERE allocation_id = $1 AND returned_at IS NULL`, allocationID)
 	return err
 }
 

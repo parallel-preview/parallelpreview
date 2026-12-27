@@ -28,10 +28,11 @@ type PersistFolder struct {
 	UpdatedAt  time.Time
 }
 
-// PersistInUseError: the folder is attached to another box that has not ended (only one at a time).
+// PersistInUseError: the folder is attached to another box that has not ended (only one at a time). Stopping means that box is stopping: the folder is released once it is saved and the box has stopped.
 type PersistInUseError struct {
-	Name  string
-	BoxID string
+	Name     string
+	BoxID    string
+	Stopping bool
 }
 
 func (e *PersistInUseError) Error() string {
@@ -74,26 +75,27 @@ func scanPersists(rows *sql.Rows, err error) ([]*PersistFolder, error) {
 	return out, rows.Err()
 }
 
-// activeBoxOf returns the box's id while it has not ended (for "is the box the folder is attached to still there"); empty if ended or
-// missing.
-func activeBoxOf(ctx context.Context, q interface {
+// persistHeldBy returns the box the folder is attached to now; nil if not attached, or if that box has ended or does not exist.
+func persistHeldBy(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, boxID string) (string, error) {
-	if boxID == "" {
-		return "", nil
+}, f *PersistFolder) (*PersistInUseError, error) {
+	if f.BoxID == "" {
+		return nil, nil
 	}
-	var status string
-	err := q.QueryRowContext(ctx, `SELECT status FROM boxes WHERE id = $1`, boxID).Scan(&status)
+	var b Box
+	var frozen, stopRequested sql.NullTime
+	err := q.QueryRowContext(ctx, `SELECT status, frozen_at, stop_requested_at FROM boxes WHERE id = $1`, f.BoxID).Scan(&b.Status, &frozen, &stopRequested)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if Final(status) {
-		return "", nil
+	if Final(b.Status) {
+		return nil, nil
 	}
-	return boxID, nil
+	b.FrozenAt, b.StopRequestedAt = nullTime(frozen), nullTime(stopRequested)
+	return &PersistInUseError{Name: f.Name, BoxID: f.BoxID, Stopping: PublicStatus(&b) == StatusStopping}, nil
 }
 
 // AttachPersist attaches the account's folder to a box (creating an empty one if missing). already means it was already attached to
@@ -116,10 +118,10 @@ func (s *Store) AttachPersist(ctx context.Context, tenantID, name, boxID string)
 	if f.BoxID == boxID {
 		return f, true, tx.Commit()
 	}
-	if other, err := activeBoxOf(ctx, tx, f.BoxID); err != nil {
+	if other, err := persistHeldBy(ctx, tx, f); err != nil {
 		return nil, false, err
-	} else if other != "" {
-		return nil, false, &PersistInUseError{Name: name, BoxID: other}
+	} else if other != nil {
+		return nil, false, other
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE persist_folders SET box_id = $3, attached_at = now(), updated_at = now() WHERE tenant_id = $1 AND name = $2`, tenantID, name, boxID); err != nil {
 		return nil, false, err
@@ -136,10 +138,8 @@ func (s *Store) PersistInUse(ctx context.Context, tenantID string, names []strin
 		return nil, err
 	}
 	for _, f := range list {
-		if other, err := activeBoxOf(ctx, s.db, f.BoxID); err != nil {
-			return nil, err
-		} else if other != "" {
-			return &PersistInUseError{Name: f.Name, BoxID: other}, nil
+		if other, err := persistHeldBy(ctx, s.db, f); err != nil || other != nil {
+			return other, err
 		}
 	}
 	return nil, nil
@@ -191,10 +191,10 @@ func (s *Store) ImportPersist(ctx context.Context, tenantID, name, key, sha256 s
 	if err != nil {
 		return "", err
 	}
-	if other, err := activeBoxOf(ctx, tx, f.BoxID); err != nil {
+	if other, err := persistHeldBy(ctx, tx, f); err != nil {
 		return "", err
-	} else if other != "" {
-		return "", &PersistInUseError{Name: name, BoxID: other}
+	} else if other != nil {
+		return "", other
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE persist_folders SET object_key = $3, sha256 = $4, bytes = $5, manifest = '', saved_at = now(), saved_by_box = '',
 		box_id = NULL, attached_at = NULL, updated_at = now() WHERE tenant_id = $1 AND name = $2`, tenantID, name, key, sha256, bytes); err != nil {
@@ -215,8 +215,13 @@ func (s *Store) DetachAllPersist(ctx context.Context, boxID string) error {
 	return err
 }
 
-// DeletePersist deletes the account's folder and returns its content key (the caller deletes it from S3). Returns *PersistInUseError if
-// attached to a box that has not ended.
+// DetachTenantPersist detaches all of the account's folders from their boxes (account deletion, before stopping the boxes).
+func (s *Store) DetachTenantPersist(ctx context.Context, tenantID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE persist_folders SET box_id = NULL, attached_at = NULL, updated_at = now() WHERE tenant_id = $1 AND box_id IS NOT NULL`, tenantID)
+	return err
+}
+
+// DeletePersist deletes the account's folder and returns its content key (the caller deletes it from S3). Returns *PersistInUseError if attached to a box that has not ended.
 func (s *Store) DeletePersist(ctx context.Context, tenantID, name string) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -227,10 +232,10 @@ func (s *Store) DeletePersist(ctx context.Context, tenantID, name string) (strin
 	if err != nil {
 		return "", err
 	}
-	if other, err := activeBoxOf(ctx, tx, f.BoxID); err != nil {
+	if other, err := persistHeldBy(ctx, tx, f); err != nil {
 		return "", err
-	} else if other != "" {
-		return "", &PersistInUseError{Name: name, BoxID: other}
+	} else if other != nil {
+		return "", other
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM persist_folders WHERE tenant_id = $1 AND name = $2`, tenantID, name); err != nil {
 		return "", err

@@ -578,12 +578,7 @@ func (s *Service) Start(ctx context.Context, p Principal, req StartRequest) (*Bo
 	if err != nil {
 		return nil, userErr(400, "%v", err)
 	}
-	// Allocate the fixed IP and attach it to the gateway first (shared by all boxes of the account); a persistent folder goes to one box at a time, so check before opening rather than let a half-opened box collide with it
-	if egress == EgressDedicated {
-		if err := s.prepareEgress(ctx, p.TenantID, normalizedEgressID(req.EgressID)); err != nil {
-			return nil, err
-		}
-	}
+	// A persistent folder goes to one box at a time: check before opening, rather than let a half-opened box collide with it
 	if err := s.checkPersistFree(ctx, p.TenantID, persist); err != nil {
 		return nil, err
 	}
@@ -593,6 +588,12 @@ func (s *Service) Start(ctx context.Context, p Principal, req StartRequest) (*Bo
 	}
 	if !gate.Allowed {
 		return nil, userErr(402, "%s", NoCreditsMessage(gate))
+	}
+	// attach the account's fixed IP to a gateway first (all boxes of an account can use it); an account without one is refused here
+	if egress == EgressDedicated {
+		if err := s.prepareEgress(ctx, p.TenantID, normalizedEgressID(req.EgressID)); err != nil {
+			return nil, err
+		}
 	}
 	project, err := s.store.projectSpelling(ctx, p.TenantID, cleanProject(req.Project))
 	if err != nil {
@@ -992,8 +993,20 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	}
 	// Save persistent folders before freezing: if the frozen box is later reclaimed by idle rules or its host is lost, this copy is what remains. Unchanged ones are not uploaded and no process is stopped;
 	// changed ones first have the processes holding their files exit before saving (browser databases and LevelDB corrupt if copied file by file while open); they restart themselves after waking if needed.
-	// Save what the database has mounted (including later REST mounts), not the caller's b.Persist
-	s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
+	// Save what the database has attached (including later REST attaches), not the caller's b.Persist. A box that does not answer is frozen without saving: waiting would use up the freeze time,
+	// and then it could only be marked interrupted, losing the machine with /work
+	if s.canSavePersist(ctx, b) {
+		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
+	}
+	// If someone stopped it while it saved (a stop begun before the lock was taken, not waiting for this freeze), it is not frozen: the stopping side finishes it; frozen, the save they queued
+	// in the box would never answer, and they would wait until persistStopLimit
+	cur, err := s.store.Get(ctx, b.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Status != StatusReady {
+		return errFreezeSkipped
+	}
 	if err := s.microvm.Freeze(ctx, b); err != nil {
 		return err
 	}
@@ -1190,10 +1203,8 @@ func (s *Service) Thaw(ctx context.Context, b *Box) (*Box, error) {
 		log.Printf("[boxes] clear the wait of box %s: %v", b.ID, err)
 	}
 	// Fixed egress: on the same host hostd reattached it from the record before resuming; a box moved to another host has outbound connections blocked, so the new host attaches the gateway here
-	if fresh.Egress == EgressDedicated {
-		if err := s.applyEgress(tctx, fresh); err != nil {
-			log.Printf("[egress] box %s after thaw: %v (retried on its next call)", b.ID, err)
-		}
+	if err := s.connectEgress(tctx, fresh); err != nil {
+		log.Printf("[egress] box %s after thaw: %v (retried on its next call)", b.ID, err)
 	}
 	// Frozen for long (ECR tokens expire after 12 hours, frozen boxes are kept 24): renew docker login before returning, so versions started by sandbox_wire
 	// and the agent's own docker pull can pull. A failure is only logged and does not block this operation (the routine refresh every 10 hours retries).
@@ -1255,11 +1266,19 @@ func (s *Service) Wake(ctx context.Context, b *Box) error {
 	return s.store.Touch(ctx, b.ID)
 }
 
-// ready is the entry of every tenant operation: resume if frozen, then the usual operable checks.
+// ready is the entry of every tenant operation: wake the box (awake), then make sure its fixed egress is attached (ensureEgress).
+func (s *Service) ready(ctx context.Context, b *Box) error {
+	if err := s.awake(ctx, b); err != nil {
+		return err
+	}
+	return s.ensureEgress(ctx, b)
+}
+
+// awake: resume if frozen, then the usual operable checks. Changing a box's egress goes only this far (SetBoxEgressResource): the one being replaced need not be attached first.
 // Tool calls that count as use (WithToolCall) record a use first (Store.BeginUse): the reaper recounts idle from this moment, so a running call is never frozen.
 // If the reaper is already freezing it (BeginFreeze held, not done), wait for the freeze and then resume, rather than send the call into a box mid-snapshot.
 // The reaper itself (phones still idle) and people's actions in the app do not record use and leave the AI's state unchanged.
-func (s *Service) ready(ctx context.Context, b *Box) error {
+func (s *Service) awake(ctx context.Context, b *Box) error {
 	// Archived (or being restored from a cold snapshot): restore first, then continue as an ordinary box (cold.go)
 	if b.Archived() || b.RestoringCold() {
 		fresh, err := s.restoreCold(ctx, b)
@@ -1303,7 +1322,7 @@ func (s *Service) ready(ctx context.Context, b *Box) error {
 	if err := s.operable(b); err != nil {
 		return s.withSavedWork(ctx, b, err)
 	}
-	return s.ensureEgress(ctx, b)
+	return nil
 }
 
 type toolCallKey struct{}
@@ -1327,18 +1346,16 @@ var freezingPollEvery = time.Second
 // Returns at once when the box is no longer ready (frozen, stopped), and also when the mark expired (the control died mid-freeze).
 func (s *Service) waitFreezing(ctx context.Context, id string) (*Box, error) {
 	for {
-		b, err := s.store.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if b.Status != StatusReady {
-			return b, nil
-		}
+		// check the lock before reading the box: the other way round, a freeze finishing between the two reads would return the copy from before it froze
 		freezing, err := s.store.Freezing(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		if !freezing {
+		b, err := s.store.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if b.Status != StatusReady || !freezing {
 			return b, nil
 		}
 		select {
@@ -1667,23 +1684,37 @@ func (s *Service) stopIdle(ctx context.Context, b *Box, reason string) error {
 
 func (s *Service) stop(ctx context.Context, b *Box, reason string, mode stopMode) error {
 	s.recordNow(ctx, b, eventFields{Kind: EventStop, Summary: reason})
+	if b.Status == StatusReady {
+		// if it is being frozen, wait until frozen (or given up) before stopping: a save asked for now would stall with the machine and never answer; a frozen box was saved before freezing
+		fresh, err := s.waitFreezing(ctx, b.ID)
+		if err != nil {
+			return err
+		}
+		b = fresh
+	}
 	if Final(b.Status) {
 		return nil
 	}
 	if b.Status == StatusSpare {
 		return userErr(409, "box %s is a spare, not yours", b.ID)
 	}
+	// persistent folders: if the box is still running, save first (a frozen box was saved before freezing and cannot save here); whether it can save is asked before turning stopping (canSavePersist)
+	running := b.Reported() && b.Status != StatusFrozen
+	save := running && s.canSavePersist(ctx, b)
 	fresh, err := s.store.Transition(ctx, b.ID, EvStop, reason)
+	if fresh != nil && Final(fresh.Status) {
+		// someone else reclaimed it while we asked (stopped, marked interrupted): nothing to stop
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	// The export location follows the table at the moment of turning stopping: a background export may have been recorded after the caller read the box
 	parked := fresh.ParkedURI
-	// Persistent folders: if the box is still running, have the processes holding their files exit, then save (frozen boxes saved before freezing and cannot save here)
-	if b.Reported() && b.Status != StatusFrozen {
-		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
-	}
-	if b.Reported() && b.Status != StatusFrozen {
+	if running {
+		if save {
+			s.savePersistBeforeStop(ctx, b)
+		}
 		sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		if err := s.boxd.Shutdown(sctx, b, b.BoxToken, reason); err != nil {
 			log.Printf("[boxes] shutdown %s: %v", b.ID, err)
@@ -1750,8 +1781,12 @@ func (s *Service) SuspendChargedBoxes(ctx context.Context, tenantID, reason stri
 
 // StopAllForTenant stops every running box of the tenant (account deletion), then returns devices on the tenant's ended boxes:
 // Stop itself does not return devices and normally the reaper's next round does; here it does not wait, so emulators are not billed for that gap.
+// Persistent folders are detached first: they are deleted with the account next, so stopping need not save another copy.
 // Returns errors for boxes not stopped or devices not returned (account deletion needs to know it finished); boxes that cannot stop stay stopping and a second call retries.
 func (s *Service) StopAllForTenant(ctx context.Context, tenantID, reason string) error {
+	if err := s.store.DetachTenantPersist(ctx, tenantID); err != nil {
+		return fmt.Errorf("detach the persistent folders of %s: %w", tenantID, err)
+	}
 	return s.stopTenantBoxes(ctx, tenantID, reason, false)
 }
 
@@ -1788,9 +1823,12 @@ func (s *Service) stopTenantBoxes(ctx context.Context, tenantID, reason string, 
 	return errors.Join(errs...)
 }
 
-// FinishStop reclaims a box stuck in stopping: try releasing the machine once more and mark it terminated either way.
-// A machine still alive does not become an orphan: the host's next report lists it as unknown to the control, and hostd reclaims it itself.
+// FinishStop reclaims a box stuck in stopping: if the box still answers, its persistent folders are saved first (a stop whose control went away had not finished saving), then releasing the machine is tried once more
+// and it is marked terminated either way. A machine still alive does not become an orphan: the host's next report lists it as unknown to the control, and hostd reclaims it itself.
 func (s *Service) FinishStop(ctx context.Context, b *Box) {
+	if b.Reported() && s.canSavePersist(ctx, b) {
+		s.savePersistBeforeStop(ctx, b)
+	}
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err := s.terminatePlacement(tctx, b)
 	cancel()

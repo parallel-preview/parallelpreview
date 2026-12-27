@@ -28,7 +28,9 @@ export interface ReviewPageEvent {
 // The psbx-status that REVIEW_TELEMETRY in the product page attaches each time it hands over its activity log: gap is
 // the longest main-thread stall in that span (ms), mic / micMuted are how many audio captures the page still has open
 // and how many of them are muted, nodes is the page's element count; receivedAt is when ParallelPreview received it.
-export interface ReviewPageStatus { at: number; gap: number; vis: string; mic: number; micMuted: number; nodes: number; path: string; receivedAt: number }
+// micSince is when the product started listening (epoch ms, 0 when it isn't), hears is whether it can hear right now
+// (reviewSurface's hear); both are absent when the page's microphone can't be reached.
+export interface ReviewPageStatus { at: number; gap: number; vis: string; mic: number; micMuted: number; micSince?: number; hears?: boolean; nodes: number; path: string; receivedAt: number }
 export interface PushPreload { backgroundLoads: number; loaded: boolean; sinceOpenMs: number; loadedAfterMs?: number }
 // The native shell's state for this launch (pageSession writes it into the live record): processStartedAt is when the
 // app process started (ms). The next time the web layer starts it compares: the same value means only the web layer

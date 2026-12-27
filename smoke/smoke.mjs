@@ -130,6 +130,7 @@ const p = await signedIn({ viewport: { width: 390, height: 844 }, deviceScaleFac
 await p.getByText('Yoga class booking').first().waitFor();
 await see('list');
 await p.goto(`${ORIGIN}/design/${draft.designId}`);
+await p.getByTestId('draft-canvas-heading').click(); // a phone keeps the page's own actions in the menu its title opens
 await p.getByTestId('design-final-toggle').waitFor();
 await see('draft');
 ok("the draft's own link opens in the app: the owner can make it final");

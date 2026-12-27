@@ -108,4 +108,100 @@ describe('browser review: the product page in an iframe', () => {
     await expect(surface.source().snapshot()).rejects.toThrow('Product page not connected');
     await surface.close();
   });
+
+  it('only the page the person is using gets the microphone, for the opened address alone; never the camera or location', async () => {
+    const surface = reviewSurface(box);
+    void surface.preload(`${PUBLIC_PAGE}/`);
+    const ahead = productFrame();
+    expect(ahead.allow).toBe('clipboard-write; fullscreen');
+
+    // Whether it may listen is fixed when it loads: "use it" swaps in another copy and removes the hidden one
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    const used = productFrame();
+    expect(used).not.toBe(ahead);
+    expect(ahead.isConnected).toBe(false);
+    expect(used.allow).toBe(`clipboard-write; fullscreen; microphone ${PUBLIC_PAGE}`);
+    expect(document.querySelectorAll('iframe')).toHaveLength(1);
+    await surface.close();
+  });
+
+  it('leaving hides the page at once, takes its last recorded changes, then closes it; coming back opens a new one', async () => {
+    vi.useFakeTimers();
+    const surface = reviewSurface({ ...box, replayRender: true } as BoxSummary);
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    const frame = productFrame();
+    vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => {});
+    pageLoads(frame);
+    pageSays(frame, PUBLIC_PAGE, { psbx: 'review-page', type: 'hello', features: [] });
+
+    surface.beforeStop();
+    surface.park();
+    expect(document.querySelector('[data-testid="review-product-layer"]')!.hasAttribute('inert')).toBe(true);
+    pageSays(frame, PUBLIC_PAGE, { psbx: 'review-page', type: 'replay', events: [{ type: 3 }] });
+    vi.advanceTimersByTime(400);
+    expect(document.querySelector('iframe')).toBeNull();
+    expect(surface.preloaded(`${PUBLIC_PAGE}/`)).toBe(false);
+    await expect(surface.source().replay!()).resolves.toEqual([{ type: 3 }]);
+
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    expect(productFrame()).not.toBe(frame);
+    expect(productFrame().allow).toContain(`microphone ${PUBLIC_PAGE}`);
+    await surface.close();
+  });
+
+  it('coming back before the page has closed keeps the new page', async () => {
+    vi.useFakeTimers();
+    const surface = reviewSurface(box);
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    surface.park();
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    vi.advanceTimersByTime(1_000);
+    expect(productFrame()?.isConnected).toBe(true);
+    await surface.close();
+  });
+
+  it('entering while the page is still loading: the next page in line waits for the one the person is using', async () => {
+    const surface = reviewSurface(box);
+    let done = false;
+    const ahead = surface.preload(`${PUBLIC_PAGE}/`).then(() => { done = true; });
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(done).toBe(false);
+    pageLoads(productFrame());
+    await ahead;
+    expect(done).toBe(true);
+    await surface.close();
+  });
+
+  it('says when the product starts listening, and gives every new page the silence chosen now', async () => {
+    const surface = reviewSurface(box);
+    const since: number[] = [];
+    surface.watchMic((value) => since.push(value));
+    await surface.open(stage, `${PUBLIC_PAGE}/`);
+    const frame = productFrame();
+    const postMessage = vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => {});
+    const status = (value: object) => pageSays(frame, PUBLIC_PAGE, { psbx: 'review-page', type: 'events', events: [{ kind: 'psbx-status', ...value }] });
+    const hear = (on: boolean) => [{ psbx: 'review-app', type: 'hear', on }, PUBLIC_PAGE];
+    pageLoads(frame);
+    pageSays(frame, PUBLIC_PAGE, { psbx: 'review-page', type: 'hello', features: [] });
+    // An older review-capture.js can't reach the microphone: the product is never said to be listening
+    status({ mic: 1 });
+    expect(since).toEqual([0]);
+    status({ mic: 1, micSince: 5_000, hears: true });
+    expect(since).toEqual([0, 5_000]);
+
+    postMessage.mockClear();
+    surface.hear(false);
+    status({ mic: 1, micSince: 5_000, hears: false });
+    expect(postMessage.mock.calls).toEqual([hear(false)]);
+
+    // Another page: the microphone went with the previous page; the new page can still hear, so say it again
+    pageLoads(frame);
+    expect(since).toEqual([0, 5_000, 0]);
+    pageSays(frame, PUBLIC_PAGE, { psbx: 'review-page', type: 'hello', features: [] });
+    postMessage.mockClear();
+    status({ mic: 0, micSince: 0, hears: true });
+    expect(postMessage.mock.calls).toEqual([hear(false)]);
+    await surface.close();
+  });
 });

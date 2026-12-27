@@ -105,6 +105,7 @@ func TestNoCapacitySaysWhetherAnyHostCanDoItAgainstPostgres(t *testing.T) {
 	h.svc.microVMOnly = true
 	useEgress(h, newFakeAddresses(), "dev")
 	tenant, _ := seedTenant(t, h.pool, "tenant-no-egress-host", PlanPro, 3401)
+	planIP(t, h, tenant.TenantID)
 	start := func(egress string) error {
 		t.Helper()
 		b, err := h.svc.Start(ctx, tenant, StartRequest{Egress: egress})

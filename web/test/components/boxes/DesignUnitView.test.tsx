@@ -9,10 +9,25 @@ import type { ReportDraft } from '../../../src/shell';
 import { drawMark } from '../../../../packages/review/src/draftCanvas/marks';
 import type { BoxMessage, Design } from '../../../src/api/types';
 
-const h = vi.hoisted(() => ({ designMessages: vi.fn(), setDesignFinal: vi.fn(), sendReport: vi.fn(), draft: undefined as unknown, speech: true, listeners: new Set<() => void>() }));
+interface VoiceLane { hear: (text: string) => void; finish: (text: string) => void }
+const h = vi.hoisted(() => ({ lanes: [] as VoiceLane[], micDenied: false, designMessages: vi.fn(), setDesignFinal: vi.fn(), sendReport: vi.fn(), draft: undefined as unknown, speech: true, listeners: new Set<() => void>() }));
 vi.mock('../../../src/i18n/react', async (importOriginal) => ({ ...(await importOriginal<object>()), useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }) }));
 vi.mock('../../../src/lib/reports', async (importOriginal) => ({ ...(await importOriginal<object>()), sendReport: h.sendReport }));
-vi.mock('../../../src/lib/voice/useVoiceDictation', () => ({ speechAvailable: () => h.speech, useVoiceDictation: () => ({ isVoiceMode: false, notice: '', startRecording: vi.fn(), stopForInsert: vi.fn() }) }));
+// A stand-in for listening: each lane keeps its own state; hear is what was heard, and stopForInsert writes back only on finish (the real one waits for the transcription)
+vi.mock('../../../src/lib/voice/useVoiceDictation', async () => {
+  const { useRef, useState } = await import('react');
+  return { speechAvailable: () => h.speech, useVoiceDictation: ({ setInput }: { setInput: (text: string) => void }) => {
+    const [phase, setPhase] = useState<'' | 'recording' | 'transcribing'>(''), [transcript, setTranscript] = useState(''), [notice, setNotice] = useState('');
+    const input = useRef(setInput); input.current = setInput;
+    const lane = useRef<VoiceLane | null>(null);
+    const drop = () => { setPhase(''); setTranscript(''); };
+    lane.current ||= { hear: (text) => { setTranscript(text); input.current(text); }, finish: () => {} };
+    return { isVoiceMode: !!phase, isPreparing: false, isRecording: phase === 'recording', isTranscribing: phase === 'transcribing', isPolishing: false, activity: transcript ? 'hearing' : 'idle', audioLevels: [], transcript, notice,
+      startRecording: async () => { if (h.micDenied) { setNotice('micAccessDenied'); return false; } setTranscript(''); setPhase('recording'); h.lanes.push(lane.current!); return true; },
+      stopForInsert: () => new Promise<null>((done) => { setPhase('transcribing'); lane.current!.finish = (text) => { input.current(text); drop(); done(null); }; }),
+      discard: () => { drop(); input.current(''); }, abort: drop };
+  } };
+});
 // Drawing a mark into the image before sending needs a browser canvas: here only whether it is drawn, and with which number
 vi.mock('../../../../packages/review/src/draftCanvas/marks', async (importOriginal) => ({ ...(await importOriginal<object>()),
   fetchDraftImage: vi.fn(async (url: string) => new Blob([url])), drawMark: vi.fn(async (_image: Blob, _mark: unknown, number: number) => new Blob([`mark ${number}`])) }));
@@ -42,7 +57,8 @@ beforeEach(() => {
   // jsdom has no layout: a 1000×600 canvas in a 1280 wide window (a computer)
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) { return this.className === 'draft-canvas-stage' ? 1000 : screenWidth; });
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600);
-  localStorage.removeItem('draftCanvas.hintSeen');
+  localStorage.removeItem('draftCanvas.fingerHintSeen'); localStorage.removeItem('draftCanvas.typeFirst'); localStorage.setItem('psbx.voiceConsent.v1', '1');
+  h.lanes.length = 0; h.micDenied = false;
   h.draft = { id: 'draft-1', text: '', notes: [], recordings: [] };
   container = document.createElement('div');
   document.body.append(container);
@@ -67,7 +83,7 @@ async function render(props: { guest?: boolean; versions?: number } = {}) {
   const { DesignUnitView } = await import('../../../src/components/boxes/DesignUnitView');
   await act(async () => root.render(createElement(DesignUnitView, {
     token: props.guest ? '' : 'member', owner: props.guest ? 'guest' : 't1', designs: props.versions === 1 ? [version(1)] : [version(2), version(1)], failed: false, onRetry: () => {},
-    topic: '新手引導', onTopicChange: () => {}, manage: !props.guest, bar: ({ controls, final, state }) => createElement('div', { 'data-testid': 'bar', 'data-state': state }, controls, final),
+    topic: '新手引導', onTopicChange: () => {}, manage: !props.guest, bar: ({ controls, heading, final, state }) => createElement('div', { 'data-testid': 'bar', 'data-state': state }, controls, heading, final),
   })));
   await act(async () => {});
 }
@@ -115,6 +131,90 @@ describe('design final', () => {
     h.designMessages.mockResolvedValue({ messages: [] });
     await render({ guest: true });
     expect(query('design-final-toggle')).toHaveLength(0);
+  });
+});
+
+// Circling starts listening right away, without pressing the microphone again
+describe('speaking right after marking', () => {
+  beforeEach(() => { h.designMessages.mockResolvedValue({ messages: [] }); });
+  const circle = (x: number) => drag([x, 200], [x + 60, 200], [x + 60, 260], [x, 260]);
+  const texts = () => draft().notes.map((note) => note.text);
+  const bar = () => container.querySelectorAll('[data-testid="draft-canvas-popup"] [data-testid="draft-canvas-mic"]').length === 0;
+
+  it('listens as soon as the circle is drawn, and Done closes the microphone', async () => {
+    await render();
+    await circle(300);
+    expect(h.lanes).toHaveLength(1);
+    expect(bar()).toBe(true);
+    await act(async () => h.lanes[0].hear('按鈕改大'));
+    expect((query('draft-canvas-text')[0] as HTMLTextAreaElement).value).toBe('按鈕改大');
+    await click('draft-canvas-pin');
+    await circle(500);
+    await act(async () => h.lanes[0].finish('按鈕改大一點'));
+    expect(h.lanes).toHaveLength(2);
+  });
+
+  it('hears the next circle while the words of the one before are still being written', async () => {
+    await render();
+    await circle(300);
+    await act(async () => h.lanes[0].hear('第一'));
+    await circle(500);
+    expect(h.lanes).toHaveLength(2);
+    await act(async () => h.lanes[1].hear('第二'));
+    await act(async () => h.lanes[0].finish('第一個改大'));
+    await act(async () => { h.sendReport.mockResolvedValue({ id: 'r1', at: '2026-10-30T13:00:00Z', reviewId: 'dsn_2', text: '', noteCount: 2, recordingCount: 0 }); });
+    await click('draft-canvas-send');
+    expect(h.sendReport).not.toHaveBeenCalled();
+    await act(async () => h.lanes[1].finish('第二個拿掉'));
+    await act(async () => {});
+    expect(texts()).toEqual(['第一個改大', '第二個拿掉']);
+    expect(h.sendReport).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps what is typed and stops listening', async () => {
+    await render();
+    await circle(300);
+    await type('draft-canvas-text', '我用打的');
+    expect(bar()).toBe(false);
+    await click('draft-canvas-pin');
+    await circle(500);
+    expect(texts()[0]).toBe('我用打的');
+    expect(h.lanes).toHaveLength(2);
+  });
+
+  it('lets typing take over after words were heard, keeping both', async () => {
+    await render();
+    await circle(300);
+    await act(async () => h.lanes[0].hear('按鈕'));
+    expect((query('draft-canvas-text')[0] as HTMLTextAreaElement).readOnly).toBe(false);
+    await type('draft-canvas-text', '按鈕改大');
+    expect(bar()).toBe(false);
+    await circle(500);
+    expect(texts()[0]).toBe('按鈕改大');
+  });
+
+  it('is for typing after the microphone was refused, until the microphone is pressed again', async () => {
+    h.micDenied = true;
+    await render();
+    await circle(300);
+    expect(container.textContent).toContain('The microphone is off');
+    h.micDenied = false;
+    await circle(500);
+    expect(h.lanes).toHaveLength(0);
+    await click('draft-canvas-mic');
+    await circle(700);
+    expect(h.lanes).toHaveLength(2);
+  });
+
+  it('asks once before the first recording, and Not now means typing from then on', async () => {
+    localStorage.removeItem('psbx.voiceConsent.v1');
+    await render();
+    await circle(300);
+    const dialog = () => document.querySelector('[role="dialog"]');
+    expect(dialog()).not.toBeNull();
+    await act(async () => dialog()!.querySelectorAll('button')[0].click());
+    await circle(500);
+    expect([dialog(), h.lanes.length]).toEqual([null, 0]);
   });
 });
 
@@ -200,7 +300,19 @@ describe('draft canvas', () => {
     await tap(400, 200);
     await type('draft-canvas-text', '字太小');
     expect(query('draft-canvas-hint')).toHaveLength(0);
+    // A note just circled has typing, the microphone and Done; delete appears after coming back through its number
+    expect(query('draft-canvas-remove')).toHaveLength(0);
     await click('draft-canvas-done');
+    await click('draft-canvas-pin');
+    expect(query('draft-canvas-remove')).toHaveLength(1);
+    await click('draft-canvas-done');
+    // Tools and views take no room: the versions and all screens are in the menu the title opens
+    expect(query('draft-canvas-tool-arrow')).toHaveLength(0);
+    await click('draft-canvas-heading');
+    expect(query('draft-canvas-menu')[0].textContent).toContain('Version 1');
+    await click('draft-canvas-heading');
+    // Closing goes through the browser's back, which lands on the next tick
+    await vi.waitFor(() => act(async () => { expect(query('draft-canvas-menu')).toHaveLength(0); }));
     await click('draft-canvas-review');
     expect(query('draft-canvas-panel')).toHaveLength(1);
     expect((query('draft-canvas-comment-text')[0] as HTMLTextAreaElement).value).toBe('字太小');
@@ -246,8 +358,17 @@ describe('draft canvas', () => {
     await render({ guest: true });
     expect(h.designMessages).toHaveBeenCalledWith('', 'dsg_abc', 200, localStorage.getItem('psbx.guestId'));
     expect(query('report-guest-name')).toHaveLength(1);
+    expect(query('report-guest-name')[0].compareDocumentPosition(query('draft-canvas-overall')[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(query('report-delivery').map((item) => item.dataset.reportId)).toEqual(['r1']);
     expect(container.textContent).not.toContain('reportSentBy');
+  });
+
+  it('opens with an empty name, whatever an earlier visit typed on this device', async () => {
+    localStorage.setItem('psbx.guestName', '上次的人');
+    await render({ guest: true });
+    const field = query('report-guest-name')[0].querySelector('input')!;
+    expect(field.value).toBe('');
+    expect(field.autocomplete).toBe('off');
   });
 
   it('shows the account that drew it who sent each report', async () => {
