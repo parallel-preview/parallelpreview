@@ -1,0 +1,12 @@
+{
+  "ClipboardAllowedForUrls": [
+    "http://localhost:*",
+    "https://localhost:*",
+    "http://127.0.0.1:*",
+    "https://127.0.0.1:*",
+    "http://[::1]:*",
+    "[*.]localhost",
+    "[*.]parallelpreview.com"
+  ],
+  "TranslateEnabled": false
+}

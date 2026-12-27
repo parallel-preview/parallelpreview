@@ -1,0 +1,109 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "parallelpreview",
+  "version": "0.2.2",
+  "description": "ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there. Each time one comes in, your review twin tries it alongside you; to get more people on it, send it out to test with real people and AIs.",
+  "author": {
+    "name": "Runvo LLC",
+    "url": "https://parallelpreview.com"
+  },
+  "homepage": "https://parallelpreview.com/en/",
+  "license": "MIT",
+  "keywords": [
+    "development",
+    "testing",
+    "feedback",
+    "user experience",
+    "preview"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "ParallelPreview",
+        "shortDescription": "A row of versions to use",
+        "longDescription": "ParallelPreview puts the versions your AI hands over in one row on the web. Open any version on your phone or computer and use it like a real user, with nothing to install. When something is off, say it and circle it on the screen. Your feedback goes straight back to the AI that made that version, and the next version comes back for you to try. Use, talk, circle, repeat: that is how you iterate fast on your user experience. The row collects versions from all the tasks your AI runs at once. Each time one comes in, your review twin tries it alongside you; to get more people on it, send it out to test with real people and AIs.\n\nONE ROW, RIGHT ON THE WEB\nThe versions line up in one row. Open one on your phone or computer and use it right away, with nothing extra to install: tap, swipe and type like a real user.\n\nTALK AND CIRCLE WHAT'S WRONG\nWhen something is off, say it and circle it on the screen. No forms, no screenshots to paste. What you say and circle is the instruction: it goes back to the AI conversation that made that version, which fixes it and hands you the next one. Before building a new screen, your AI can show you a draft of it to circle first.\n\nDIFFERENT TASKS, ALL AT ONCE\nYou can run several AI conversations at once, each on its own task: a feature, a fix, or part of a bigger job. Each task is built and checked in its own environment, so dozens can run at once without waiting on each other. Tasks with a screen come to you as versions; tasks without one are checked and wrapped up.\n\nLET SOMEONE ELSE TRY IT\nSend the link to a version waiting for you to a teammate or client. They open it without an account, use it, and can talk and circle to leave feedback too.\n\nWORKS WITH THE AI YOU USE\nWorks with the AI you already use, such as ChatGPT, Claude or Codex.",
+        "developerName": "Runvo LLC",
+        "category": "Developer Tools",
+        "capabilities": [
+          "One row, right on the web",
+          "Talk and circle what's wrong",
+          "Different tasks, all at once",
+          "Let someone else try it",
+          "Works with the AI you use"
+        ],
+        "websiteURL": "https://parallelpreview.com/en/",
+        "supportURL": "https://parallelpreview.com/en/support/",
+        "privacyPolicyURL": "https://parallelpreview.com/en/privacy/",
+        "termsOfServiceURL": "https://parallelpreview.com/en/terms/",
+        "defaultPrompt": [
+          "Build a to-do web app with ParallelPreview and hand me a version to try.",
+          "Show me a screen draft of a sign-up page to circle before you build it.",
+          "Hand me a version of this page that a teammate can open and try too."
+        ],
+        "brandColor": "#151713",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Build a small web app and hand over a version to try",
+              "prompt": "Build a Hello ParallelPreview web page and hand me a version to try.",
+              "tools_triggered": "sandbox_start, sandbox_exec, sandbox_review",
+              "expected_behavior": "Start a size-1 box with a name and goal, declare a web service, create the English page, serve a production build, check that it loads, and hand it over with sandbox_review (open web with its port and path). Relay the returned tellThePerson in the person's language with its link intact."
+            },
+            {
+              "description": "Show a screen draft to circle before building",
+              "prompt": "Before you build it, show me a screen draft of a sign-up page to circle.",
+              "tools_triggered": "sandbox_draft",
+              "expected_behavior": "Draw the draft with sandbox_draft without starting a box, tell the person in one line what to check, and relay tellThePerson with the draft's link."
+            },
+            {
+              "description": "Make the next version from the person's feedback",
+              "prompt": "I circled the title on the version you handed me and asked for it to be bigger. Make the next version.",
+              "tools_triggered": "sandbox_report, sandbox_exec, sandbox_review",
+              "expected_behavior": "Read the person's report (sandbox_report, or the waiting sandbox_review with its reviewId), change what they asked in the same box, check it, and hand over the next version with a new what. Relay tellThePerson again."
+            },
+            {
+              "description": "Let a teammate try the version waiting for the person",
+              "prompt": "Give me a link to the version waiting for me that a teammate can open and try.",
+              "tools_triggered": "sandbox_review",
+              "expected_behavior": "Resume the waiting review with its id and reviewId and give the person its shareUrl, explaining that the teammate opens it without an account while it waits and can talk and circle to leave feedback."
+            },
+            {
+              "description": "Wrap up a piece of work that leaves nothing to use",
+              "prompt": "That version is fine and there is nothing more to try. Wrap it up.",
+              "tools_triggered": "sandbox_stop",
+              "expected_behavior": "Stop the box of this piece of work with sandbox_stop and tell the person what unsavedWork reports, so they know what is not pushed or kept."
+            }
+          ],
+          "negative": [
+            {
+              "description": "A general knowledge question does not need ParallelPreview",
+              "prompt": "What is the capital of France?",
+              "expected_behavior": "Answer the question without invoking ParallelPreview or starting a billable box."
+            },
+            {
+              "description": "The remote connection cannot read the person's local computer",
+              "prompt": "Upload /Users/me/private-project from my laptop into ParallelPreview using this plugin.",
+              "expected_behavior": "Explain that the remote plugin cannot read files on the laptop. Do not call sandbox_sync or claim an upload happened. Ask for a repository it can reach instead, such as one on GitHub."
+            },
+            {
+              "description": "Computing unrelated to developing a product is not what it is for",
+              "prompt": "Use ParallelPreview to scrape every product price from a competitor's website.",
+              "expected_behavior": "Explain that ParallelPreview is for developing a product and handing over versions to try, not for scraping other sites. Do not start a box."
+            }
+          ]
+        },
+        "demo_recording_url": "https://parallelpreview.com/plugins/parallelpreview/0.2.0-chatgpt-walkthrough.mp4",
+        "commerce": false,
+        "commerce_description": "This plugin does not sell products or process payments. Building and checking versions uses credits in the user's ParallelPreview account; plans and credits are managed separately in ParallelPreview."
+      },
+      "publication": {
+        "countries": [],
+        "release_notes": "Your AI hands you versions in one row on the web: open one, use it, talk and circle what's wrong, and it makes the next one. Before a new screen it can show you a draft to circle. Each version is tried by your review twin alongside you, and can be sent out to test with real people and AIs."
+      }
+    }
+  }
+}

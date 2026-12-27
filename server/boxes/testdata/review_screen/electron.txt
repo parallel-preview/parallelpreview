@@ -1,0 +1,11 @@
+listen	5173	200	text/html
+listen	8000	200	text/html
+listen	3000	404	text/html; charset=utf-8
+listened
+addr	172.16.0.2
+addr	172.17.0.1
+est	74.125.164.9:443
+est	127.0.0.1:5173
+est	142.251.24.113:443
+cmd	2817	/work/eapp/node_modules/electron/dist/electron --no-sandbox . 
+win	WM_CLASS(STRING) = "ledger-desktop", "ledger-desktop" 	2817	è¨˜å¸³æ¡Œé¢ç‰ˆ 

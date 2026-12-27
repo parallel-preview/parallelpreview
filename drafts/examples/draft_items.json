@@ -1,0 +1,148 @@
+{
+  "topic": "課表加教練切換",
+  "version": 2,
+  "note": "清單上面加「課程／教練」切換；點進課程照上課流程切介紹、教練、時段、預約",
+  "spec": {
+    "boards": [
+      {
+        "title": "外層：清單上面切「課程／教練」",
+        "phones": [
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "晨光瑜伽", "gear": "設定"},
+              {"type": "segment", "items": ["課程", "教練 5"], "selected": 0, "new": true},
+              {"type": "tabs", "items": ["已預約 2", "候補中 1", "全部課程 3"], "selected": 0}
+            ],
+            "notes": [
+              {"text": "最上面加一個切換：課程／教練，預設課程", "new": true},
+              {"text": "教練後面的數字＝這週有開課的教練共幾位", "new": true},
+              {"text": "下面三格（已預約、候補中、全部課程）跟卡片原樣"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "晨光瑜伽", "gear": "設定"},
+              {"type": "segment", "items": ["課程", "教練 5"], "selected": 1, "new": true},
+              {"type": "chips", "items": ["全部 5", "哈達 2", "陰瑜伽 1", "空中 2"], "selected": 0, "new": true},
+              {"type": "row", "text": "林老師", "tag": "哈達", "sub": "週三 19:00‧剩 3 位‧在：信義教室", "new": true, "chevron": true},
+              {"type": "row", "text": "陳老師", "tag": "空中", "sub": "週四 20:00‧剩 5 位‧在：信義教室", "new": true, "chevron": true},
+              {"type": "row", "text": "王老師", "tag": "陰瑜伽", "sub": "週五 21:00‧剩 2 位‧在：大安教室", "new": true, "chevron": true},
+              {"type": "row", "text": "張老師", "tag": "哈達", "sub": "週六 09:00‧剩 1 位‧在：大安教室", "new": true, "chevron": true},
+              {"type": "row", "text": "李老師", "tag": "空中", "sub": "週日 10:00‧額滿‧可以候補", "new": true, "chevron": true}
+            ],
+            "notes": [
+              {"text": "列出這週有開課的所有教練，最近有空位的在上面", "new": true},
+              {"text": "上面一排只看某一種課；每列寫在哪間教室", "new": true},
+              {"text": "點一列 → 直接跳到那位教練的課表", "new": true},
+              {"text": "請假中的教練照列；不再開課的就不列"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "晨間哈達", "back": "課程"},
+              {"type": "sub", "text": "還有空位"},
+              {"type": "segment", "items": ["介紹", "教練", "時段", "預約"], "selected": 0, "new": true},
+              {"type": "line", "text": "晨間哈達 60 分鐘", "bold": true},
+              {"type": "chips", "items": ["週一", "週三", "週五"], "selected": 2, "new": true},
+              {"type": "scribble", "lines": 2},
+              {"type": "picture", "height": 250, "caption": "1／3‧點了放大", "new": true},
+              {"type": "picture", "height": 250, "caption": "2／3", "new": true}
+            ],
+            "notes": [
+              {"text": "從教練清單點進來，直接停在「介紹」這格", "new": true},
+              {"text": "標題列（返回、分享、選單）原樣"}
+            ]
+          },
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "睡前陰瑜伽", "back": "課程"},
+              {"type": "sub", "text": "名額已滿"},
+              {"type": "segment", "items": ["介紹", "預約"], "selected": 1, "new": true}
+            ],
+            "notes": [
+              {"text": "這堂課沒有固定教練 → 只出現介紹、預約兩格", "new": true},
+              {"text": "什麼都沒填的課，這一排整個不出現，跟現在一模一樣", "new": true},
+              {"text": "預約這格＝現在的預約頁，原樣"}
+            ]
+          }
+        ]
+      },
+      {
+        "title": "內層：照上課流程切 介紹→教練→時段→預約",
+        "phones": [
+          {
+            "items": [
+              {"type": "title", "text": "晨間哈達", "back": "課程"},
+              {"type": "segment", "items": ["介紹", "教練", "時段", "預約"], "selected": 0, "new": true},
+              {"type": "dropdown", "text": "晨間哈達（共 2 個時段）"},
+              {"type": "chips", "items": ["週一", "週三", "週五"], "selected": 2, "new": true},
+              {"type": "card", "new": true, "items": [
+                {"type": "label", "text": "這堂課適合誰"},
+                {"type": "para", "text": "初學者也可以；自備瑜伽墊或現場租借"}
+              ]},
+              {"type": "picture", "height": 230, "caption": "1／3", "new": true},
+              {"type": "picture", "height": 230, "caption": "2／3", "new": true}
+            ],
+            "notes": [
+              {"text": "一堂課一組照片，最多 3 張", "new": true},
+              {"text": "切週一／週三／週五看當天的課，預設最近一天；每堂有教練寫的介紹", "new": true},
+              {"text": "同一位教練開了好幾堂（晨間、午間…），上面選", "new": true},
+              {"text": "點圖放大、兩指縮放：用現有的看圖"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "晨間哈達", "back": "課程"},
+              {"type": "segment", "items": ["介紹", "教練", "時段", "預約"], "selected": 1, "new": true},
+              {"type": "line", "text": "林老師", "bold": true, "right": "教 8 年"},
+              {"type": "picture", "height": 560, "caption": "教練照片＋簡介‧點了全螢幕", "new": true},
+              {"type": "buttons", "items": ["追蹤教練"], "new": true}
+            ],
+            "notes": [
+              {"text": "照片＋簡介就好：教什麼、教多久、有哪些證照", "new": true},
+              {"text": "教練名跟課表上的名字一樣，看得出是哪一位", "new": true}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "晨間哈達", "back": "課程"},
+              {"type": "segment", "items": ["介紹", "教練", "時段", "預約"], "selected": 2, "new": true},
+              {"type": "line", "text": "本週時段", "bold": true},
+              {"type": "card", "new": true, "items": [
+                {"type": "line", "text": "週三  晨間", "bold": true},
+                {"type": "line", "text": "開始", "right": "07:00"},
+                {"type": "line", "text": "長度", "right": "60 分鐘"},
+                {"type": "line", "text": "名額", "right": "12 位"}
+              ]},
+              {"type": "card", "new": true, "items": [
+                {"type": "line", "text": "週五  晨間", "bold": true},
+                {"type": "line", "text": "教室", "right": "→ 信義教室"},
+                {"type": "line", "text": "教練", "right": "→ 林老師"},
+                {"type": "line", "text": "狀態", "right": "已預約／候補／取消"}
+              ]}
+            ],
+            "notes": [
+              {"text": "一個時段一張卡：時間、教室、名額", "new": true},
+              {"text": "紅色 → ＝連到哪間教室、哪位教練", "new": true},
+              {"text": "只列出來看，這裡不能改", "new": true}
+            ]
+          },
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "晨間哈達", "back": "課程"},
+              {"type": "segment", "items": ["介紹", "教練", "時段", "預約"], "selected": 3, "new": true}
+            ],
+            "notes": [
+              {"text": "標題列下面加一排，照上課流程：介紹／教練／時段／預約", "new": true},
+              {"text": "預約＝現在的預約頁：選時段、付款、收據，全部原樣"},
+              {"text": "從清單、推播、已預約點進來，預設停在預約"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

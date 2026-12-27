@@ -1,0 +1,17 @@
+[Unit]
+Description=Openbox on the box display (EWMH window manager: focus, _NET_ACTIVE_WINDOW, dialogs centred with a title bar)
+After=xvfb.service
+Wants=xvfb.service
+PartOf=xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99 HOME=/root
+# Settings are in /etc/sbx/openbox-rc.xml: no decorations on normal windows, no keybindings, one desktop, so screenshots and the takeover screen look as they would without a window manager.
+# openbox exits at once if Xvfb is not up yet; Restart tries again a second later.
+ExecStart=/usr/bin/openbox --sm-disable --config-file /etc/sbx/openbox-rc.xml
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

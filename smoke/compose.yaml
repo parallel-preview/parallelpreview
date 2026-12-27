@@ -1,0 +1,22 @@
+# Added to ../compose.yaml by run.sh: the AI provider is model.py, and nothing is shared with a ParallelPreview that
+# already runs on this machine. Paths are from the repo root, where compose.yaml is.
+services:
+  server:
+    depends_on:
+      model: { condition: service_started }
+    environment:
+      ANTHROPIC_API_KEY: smoke
+      ANTHROPIC_BASE_URL: http://model:8000
+      OPENAI_API_KEY: smoke
+      OPENAI_BASE_URL: http://model:8000/v1
+  boxhost:
+    environment:
+      BOX_NETWORK: parallelpreview-smoke-boxes
+  model:
+    image: ghcr.io/parallel-preview/server:latest
+    entrypoint: [python3, -u, /model.py]
+    volumes: ["./smoke/model.py:/model.py:ro"]
+    networks: [inside]
+
+networks:
+  boxes: { name: parallelpreview-smoke-boxes }

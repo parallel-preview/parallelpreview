@@ -1,0 +1,13 @@
+listen	8000	200	text/html
+listen	3000	404	text/html; charset=utf-8
+listen	5173	200	text/html
+listened
+addr	172.16.0.2
+addr	172.17.0.1
+est	74.125.204.188:5228
+est	142.250.21.138:443
+est	142.251.153.119:443
+est	142.251.169.84:443
+est	127.0.0.1:5173
+cmd	3500	/usr/local/share/playwright/chromium-1194/chrome-linux/chrome --disable-field-trial-config --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-back-forward-cache --disable-breakpad --disable-client-side-phishing-detection --disable-component-extensions-with-background-pages --disable-component-update --no-default-browser-check --disable-default-apps --disable-dev-shm-usage --disable-extensions --disable-features=AcceptCHFrame,AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate,AutoDeElevate,RenderDocument --enable-features=CDPScreenshotNewSurface --allow-pre-commit-input --disable-hang-monitor --disable-ipc-flooding-protection --disable-popup-blocking --disable-prompt-on-repost --disable-renderer-backgrounding --force-color-profile=srgb --metrics-recording-only --no-first-run --password-store=basic --use-mock-keychain --no-service-autorun --export-tagged-pdf --disable-search-engine-choice-screen --unsafely-disable-devtools-self-xss-warnings --edge-skip-compat-layer-relaunch --enable-automation --no-sandbox --window-size=390,844 --window-position=0,0 --user-data-dir=/work/pw/profile --remote-debugging-pipe about:blank 
+win	WM_CLASS(STRING) = "chromium-browser (/work/pw/profile)", "Chromium-browser" 	3500	è¨˜å¸³æ¡Œé¢ç‰ˆ - Chromium 

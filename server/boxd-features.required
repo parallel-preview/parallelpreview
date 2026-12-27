@@ -1,0 +1,15 @@
+# Features this version of control needs from boxd in the box image (the features boxd reports at check-in and on /health).
+# Before deploying control, deploy.sh compares the current image's features (microVM image, and the AMI for EC2 boxes)
+# against this list and stops if one is missing: rebuild the image first, then deploy control. Otherwise a control that
+# relies on a feature the image lacks (e.g. screen-orientation) cannot open any box. When control starts using a new boxd
+# feature, add it here (TestDeployRequiredBoxdFeatures in server/boxes checks this list against the Go constants).
+targetport
+addr-per-name
+scene-ports
+link
+endpoints
+take-over
+capture
+web-mark
+screen-orientation
+replay-render

@@ -1,0 +1,121 @@
+#!/bin/bash
+# psbx-ro-psql — connects read-only to a service's Postgres (usually a shared dev database) with the connection
+# string from that service's environment settings.
+#
+# Why: once a box is attached to an environment, the connection strings in /work/.sbx/env/<service>.sh point at the
+# environment's real data. Without this, every agent querying or reconciling data has to add
+# PGOPTIONS='-c default_transaction_read_only=on', guess the variable name and mask the connection string in the
+# output itself; missing any step can write to a dev database others are using, or leave the password in a log.
+# Usage: see usage() (psbx-ro-psql --help).
+set -uo pipefail
+
+ENV_DIR=${PSBX_ENV_DIR:-/work/.sbx/env}
+
+services() { ls "$ENV_DIR" 2>/dev/null | sed -n 's/\.sh$//p' | tr '\n' ' '; }
+
+usage() {
+  cat <<USAGE
+psbx-ro-psql: connect read-only to a service's Postgres (the shared dev database) with the connection string
+from that service's environment settings.
+
+  psbx-ro-psql <service> [VAR] [-- psql args...]
+  psbx-ro-psql market-data -c 'select count(*) from quotes'
+  psbx-ro-psql market-data MARKET_DATA_DB_URL -f /work/check.sql
+
+Without VAR: if exactly one variable in the settings is a postgres:// URL it is used; if several, they are listed
+for you to pick; if none but PGHOST is set, it connects with the PG* variables.
+Every transaction is read-only by default (default_transaction_read_only), and each statement is limited to
+\$PSBX_RO_STATEMENT_TIMEOUT (default 60s). This guards against slips; it is not a permission: SET can undo it.
+To write data, start your own database: psbx-testdb up.
+Connection strings and passwords in the output (stdout and stderr) are replaced with ****.
+
+Service settings are in $ENV_DIR/<service>.sh; this box has: $(services)
+USAGE
+}
+
+die() { echo "psbx-ro-psql: $*" >&2; exit 2; }
+
+case "${1:-}" in
+  "" | -h | --help | help) usage; exit 0 ;;
+esac
+svc=$1
+shift
+file="$ENV_DIR/$svc.sh"
+[ -f "$file" ] || die "no settings for service $svc ($file). Settings exist only in boxes opened with an environment; this box has: $(services)"
+
+var=
+if [ $# -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+  var=$1
+  shift
+fi
+[ "${1:-}" = "--" ] && shift
+
+# value_of VAR: reads the service settings in a subshell and takes only that one value; the other settings stay out of
+# this shell and out of psql's environment.
+value_of() {
+  # shellcheck disable=SC1090
+  (. "$file" >/dev/null 2>&1; printf '%s' "${!1:-}")
+}
+
+# Only names the file defines itself count: if the calling shell sourced a psbx-testdb .env, its DATABASE_URL does not.
+mapfile -t names < <(sed -En 's/^export ([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file")
+
+if [ -z "$var" ]; then
+  urls=()
+  pgvars=
+  for k in "${names[@]}"; do
+    case "$(value_of "$k")" in postgres://* | postgresql://*) urls+=("$k") ;; esac
+    [ "$k" = PGHOST ] && pgvars=yes
+  done
+  if [ "${#urls[@]}" -gt 1 ]; then
+    die "$svc has several Postgres connection strings; pick one: psbx-ro-psql $svc <VAR> (${urls[*]})"
+  elif [ "${#urls[@]}" = 1 ]; then
+    var=${urls[0]}
+  elif [ "$pgvars" != yes ]; then
+    die "the settings of $svc have no postgres:// connection string and no PGHOST. Variables: $(printf '%s ' "${names[@]}"); if the connection string is under another name, use psbx-ro-psql $svc <VAR>"
+  fi
+fi
+
+dsn=
+password=
+if [ -n "$var" ]; then
+  printf '%s\n' "${names[@]}" | grep -qx "$var" || die "the settings of $svc have no $var"
+  dsn=$(value_of "$var")
+  case "$dsn" in postgres://* | postgresql://*) ;; *) die "$var of $svc is not a postgres:// connection string" ;; esac
+  password=$(printf '%s' "$dsn" | sed -En 's|^[a-z]+://[^:/@]*:([^@]*)@.*|\1|p')
+else
+  password=$(value_of PGPASSWORD)
+fi
+
+timeout=${PSBX_RO_STATEMENT_TIMEOUT:-60s}
+export PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=$timeout ${PGOPTIONS:-}"
+export PSBX_RO_MASK_DSN=$dsn PSBX_RO_MASK_PW=$password
+echo "psbx-ro-psql: $svc${var:+ $var}, read-only transactions, at most $timeout per statement" >&2
+
+# Masking: replaces the connection string and password literally (values too short are left, so ordinary words in
+# the output are not replaced), writing each line as it arrives.
+mask() {
+  python3 -u -c '
+import os, sys
+secrets = [s for s in (os.environ.get("PSBX_RO_MASK_DSN", ""), os.environ.get("PSBX_RO_MASK_PW", "")) if len(s) >= 4]
+for line in sys.stdin:
+    for s in secrets:
+        line = line.replace(s, "****")
+    sys.stdout.write(line)
+'
+}
+
+run_psql() {
+  if [ -n "$dsn" ]; then
+    psql "$dsn" -v ON_ERROR_STOP=1 "$@"
+  else
+    # PG* connection: the settings are read only in this subshell; psql takes PGHOST, PGUSER, PGPASSWORD etc. from the environment.
+    # shellcheck disable=SC1090
+    (set -a; . "$file" >/dev/null 2>&1; set +a; exec psql -v ON_ERROR_STOP=1 "$@")
+  fi
+}
+
+run_psql "$@" 2> >(mask >&2) | mask
+rc=${PIPESTATUS[0]}
+wait
+exit "$rc"

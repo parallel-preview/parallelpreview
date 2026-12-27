@@ -1,0 +1,17 @@
+[Unit]
+Description=IBus for the box display (boxd listens as its panel to know when a text field has focus)
+After=xvfb.service
+Wants=xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99 HOME=/root
+RuntimeDirectory=sbx-ibus
+# ibus-daemon sees its parent is PID 1 and quits ("The parent process died"): under systemd it always is.
+# sh stays as the parent (the trailing exit keeps sh from exec'ing it); stopping the unit kills both.
+ExecStart=/bin/sh -c '/usr/bin/ibus-daemon --panel=disable --config=disable --emoji-extension=disable --address=unix:path=/run/sbx-ibus/bus --replace; exit $$?'
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

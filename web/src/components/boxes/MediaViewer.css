@@ -1,0 +1,22 @@
+@media (max-height: 480px) {
+  .psbx-media-viewer[data-kind="image"] .psbx-media-viewer-header,
+  .psbx-media-viewer[data-kind="image"] .psbx-media-viewer-bottom {
+    position: absolute;
+    right: 0;
+    left: 0;
+    z-index: 1;
+    background: color-mix(in srgb, black 55%, transparent);
+  }
+
+  .psbx-media-viewer[data-kind="image"] .psbx-media-viewer-header {
+    top: 0;
+  }
+
+  .psbx-media-viewer[data-kind="image"] .psbx-media-viewer-bottom {
+    bottom: 0;
+  }
+
+  .psbx-media-viewer-content {
+    overflow: hidden;
+  }
+}

@@ -1,0 +1,169 @@
+package boxes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/parallel-preview/parallelpreview/server/placement"
+)
+
+// thaw_rescue.go — rescue for a frozen box that cannot be woken.
+//
+// A frozen box's parked copy can fail to resume on its host (e.g. vmctl thaw never gets the Firecracker API socket and hostd returns 500). Leaving the box frozen would make
+// every call hit the same error while sandbox_start {restore} says a frozen box is not stopped and should be used directly, so the two would block each other and /work could not be recovered.
+//
+// A failed resume on the original host is first exported and resumed on another host (MicroVM.Thaw, with in-memory state intact); only when no other host can resume it either does it come here:
+//  1. Take a cold snapshot of /work from the parked copy (or its export; if the original host cannot, take it from the export on another host);
+//  2. Archive, then cold-boot back into the same box (same id, same URLs, the same path as cold.go), rerunning the background commands that were running when it froze;
+//  3. Tell the agent plainly: /work is back, but in-memory state and half-run programs from the moment of freezing are gone, and the command must be sent again.
+// If the cold snapshot fails too, the box is marked interrupted (with the parameters to reopen it), saying /work was not recovered, instead of staying stuck in frozen.
+
+var (
+	// thawRescueSnapMax: the longest the rescue waits for the cold snapshot (the caller is waiting; boxes with a lot of changes in /work usually take tens of seconds to minutes)
+	thawRescueSnapMax = 10 * time.Minute
+	// thawRescuePollEvery: the cold snapshot is taken in the background on hostd; poll this often for completion
+	thawRescuePollEvery = 3 * time.Second
+	// thawRescueHostFailures: after this many consecutive 5xx from the snapshotting host, switch route (take it from the export on another host if there is one) or give up
+	thawRescueHostFailures = 3
+)
+
+// thawBrokenError: the box's parked copy on its original host cannot be resumed (hostd 5xx, e.g. vmctl thaw never gets the Firecracker API socket),
+// and moving to another host failed too (export or import also 5xx). Only this goes to rescueThaw: the original copy is broken and retrying gives the same result.
+// A failure that leaves only the S3 export with a failed import (e.g. a full host disk) does not count: the S3 copy is fine, so the box stays frozen and the next wake retries (hostdisk_test, retention_test).
+type thawBrokenError struct {
+	host    string
+	inPlace error // error resuming on the original host
+	err     error // last error when moving to another host
+}
+
+func (e *thawBrokenError) Error() string {
+	return fmt.Sprintf("host %s: %v; on another host: %v", e.host, e.inPlace, e.err)
+}
+
+func (e *thawBrokenError) Unwrap() error { return e.err }
+
+// rescueThaw is Service.Thaw's last step when neither the original host nor another host can resume the box (cause is a hostd 5xx). The caller holds the thaw claim (ClaimThaw).
+// It returns an error even when the box is recovered: the agent's command did not run, and it must know the box came back from a reboot, not from its pre-freeze state.
+func (s *Service) rescueThaw(ctx context.Context, b *Box, cause error) (*Box, error) {
+	// Stopping halfway would leave the box half-snapshotted or half-archived: finish even if the caller disconnects
+	ctx = context.WithoutCancel(ctx)
+	why := firstLine(cause.Error(), 200)
+	log.Printf("[boxes] box %s could not resume from its frozen state (%s); saving /work from the frozen copy and starting the box again", b.ID, why)
+	s.recordNow(ctx, b, eventFields{Kind: EventStop, Summary: "could not resume from its frozen state: " + why})
+
+	if !s.rescueColdSnap(ctx, b) {
+		reason := fmt.Sprintf("it could not resume from its frozen state (%s), and its /work could not be saved from the frozen copy either, so the files in /work are lost", why)
+		if err := s.MarkInterrupted(ctx, b, reason); err != nil {
+			log.Printf("[boxes] mark %s interrupted after a failed resume: %v", b.ID, err)
+		}
+		b.Status, b.StatusReason = StatusInterrupted, reason
+		return nil, interruptedErr(b)
+	}
+
+	if err := s.archive(ctx, b, "could not resume from its frozen state ("+why+"); /work was saved"); err != nil {
+		return nil, fmt.Errorf("box %s could not resume from its frozen state (%s); its /work was saved, but setting the box aside to start it again failed: %w", b.ID, why, err)
+	}
+	cur, err := s.store.Get(ctx, b.ID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.restoreCold(ctx, cur); err != nil {
+		// Archived: the cold snapshot is kept (ColdRetention) and any later call retries from it (restoreCold's error already says so)
+		var ue *UserError
+		if errors.As(err, &ue) {
+			return nil, userErr(ue.Status, "box %s could not resume from its frozen state (%s). Its /work was saved; starting the box again from that copy failed: %s", b.ID, why, ue.Msg)
+		}
+		return nil, fmt.Errorf("box %s could not resume from its frozen state (%s). Its /work was saved; starting the box again from that copy failed (any call on the box tries again): %w", b.ID, why, err)
+	}
+	log.Printf("[boxes] box %s started again from the /work it had when it froze", b.ID)
+	return nil, userErr(409, "box %s could not resume from its frozen state (%s), so it was started again from a copy of its /work taken from the frozen box. "+
+		"Files under /work are back as they were when it froze; what was only in memory (running programs, unsaved progress, files outside /work) is gone. "+
+		"Background commands that were running were started again from the beginning (sandbox_procs lists them). "+
+		"The box is ready again at the same id and URLs: this call did not run, send it again.", b.ID, why)
+}
+
+// rescueColdSnap takes a cold snapshot of /work from the frozen box and records it on the box, returning true on success. It first takes it from the parked copy on the original host (MicroVM.ColdSnapStep);
+// if the original host keeps returning 5xx (full disk, broken hostd) and the box was exported, it takes it from the export on another host.
+func (s *Service) rescueColdSnap(ctx context.Context, b *Box) bool {
+	if b.ColdURI != "" {
+		return true // just taken by the reaper, not yet archived
+	}
+	fs, ok := s.artifacts.(frozenStore)
+	if s.microvm == nil || !ok || b.PlacementKind != PlacementMicroVM || b.ImageID == "" {
+		log.Printf("[boxes] box %s: no cold snapshot possible here", b.ID)
+		return false
+	}
+	dest := coldPrefix(fs.Bucket(), b)
+	deadline := time.Now().Add(thawRescueSnapMax)
+	fromExport, failures := false, 0
+	var except string
+	if h, err := s.microvm.hostOf(ctx, b); err == nil {
+		except = h.HostID
+	}
+	for {
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		var res placement.ColdSnapResult
+		var done bool
+		var err error
+		if fromExport {
+			res, done, err = s.microvm.coldSnapFromExportStep(cctx, b, dest, except)
+		} else {
+			res, done, err = s.microvm.ColdSnapStep(cctx, b, dest)
+		}
+		cancel()
+		switch {
+		case errors.Is(err, ErrColdUnavailable):
+			log.Printf("[boxes] box %s: no host can take a cold snapshot of it", b.ID)
+			return false
+		case errors.Is(err, placement.ErrNotFound):
+			// The host has no parked copy of this box and there is no export: nothing to snapshot
+			log.Printf("[boxes] box %s: its frozen copy is gone, nothing to take /work from: %v", b.ID, err)
+			return false
+		case err != nil:
+			log.Printf("[boxes] box %s: cold snapshot for the rescue: %v", b.ID, err)
+			if failures++; failures >= thawRescueHostFailures {
+				if fromExport || b.ParkedURI == "" {
+					return false
+				}
+				log.Printf("[boxes] box %s: its host keeps failing; taking the cold snapshot from its export on another host", b.ID)
+				fromExport, failures = true, 0
+				continue
+			}
+		case done:
+			if err := s.store.SetCold(ctx, b.ID, res.URI, res.StoredBytes); err != nil {
+				log.Printf("[boxes] box %s: record its cold snapshot: %v", b.ID, err)
+				s.dropColdPrefix(ctx, b.ID, res.URI)
+				return false
+			}
+			b.ColdURI, b.ColdBytes = res.URI, res.StoredBytes
+			log.Printf("[boxes] box %s: /work saved to %s (%s stored) after a failed resume", b.ID, res.URI, gib(res.StoredBytes))
+			return true
+		default:
+			failures = 0
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[boxes] box %s: cold snapshot not done within %s", b.ID, thawRescueSnapMax)
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(thawRescuePollEvery):
+		}
+	}
+}
+
+// coldSnapFromExportStep takes one step of a cold snapshot from the export on S3, avoiding the except host (the original host is broken). Returns ErrColdUnavailable without an export.
+func (m *MicroVM) coldSnapFromExportStep(ctx context.Context, b *Box, dest, except string) (placement.ColdSnapResult, bool, error) {
+	if b.ParkedURI == "" {
+		return placement.ColdSnapResult{}, false, ErrColdUnavailable
+	}
+	host, err := m.coldSnapHostExcept(ctx, b, except)
+	if err != nil {
+		return placement.ColdSnapResult{}, false, err
+	}
+	return m.client.ColdSnap(ctx, m.Target(host), b.ID, dest, b.ParkedURI)
+}

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# psbx-step: runs a command as a named step, recording its start time, exit code and duration to $PSBX_STEPS (set by
+# boxd for each command); sandbox_procs on this background job then also returns how far each step got, which step
+# failed and how long each took. Useful when the log is empty or too long to show progress.
+#
+#   psbx-step build -- go build ./...
+#   psbx-step test -- bash -c 'go test ./... 2>&1 | tail -50'
+#
+# The exit code is passed through, so `psbx-step a -- x && psbx-step b -- y` still stops at the first failure.
+# Outside commands started by boxd (no PSBX_STEPS) it just runs the command, printing one line before and after.
+set -u
+
+usage() {
+  echo "usage: psbx-step <name> [--] <command> [args...]" >&2
+  echo "  Runs the command as a named step; sandbox_procs lists each step's exitCode and ms." >&2
+  exit 2
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in -h|--help) usage ;; esac
+[ $# -ge 2 ] || usage
+name=$1
+shift
+[ "$1" = "--" ] && shift
+[ $# -ge 1 ] || usage
+
+# esc: escapes for a JSON string (backslash, double quote, control characters).
+esc() {
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/ }
+  s=${s//$'\n'/ }
+  s=${s//$'\r'/ }
+  printf '%s' "$s"
+}
+
+record() {
+  [ -n "${PSBX_STEPS:-}" ] || return 0
+  printf '%s\n' "$1" >>"$PSBX_STEPS" 2>/dev/null || true
+}
+
+start=$(date +%s%3N)
+record "{\"event\":\"start\",\"name\":\"$(esc "$name")\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+echo "[psbx-step] $name: start"
+"$@"
+rc=$?
+ms=$(( $(date +%s%3N) - start ))
+record "{\"event\":\"end\",\"name\":\"$(esc "$name")\",\"exitCode\":$rc,\"ms\":$ms}"
+echo "[psbx-step] $name: exit $rc after ${ms}ms"
+exit "$rc"

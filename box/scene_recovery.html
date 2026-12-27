@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ParallelPreview</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.6 system-ui,sans-serif}
+body{min-height:100svh;display:grid;place-items:center;margin:0}
+main{max-width:28rem;padding:24px}
+small{font-weight:600;opacity:.7}
+h1{font-size:1.35rem;line-height:1.35;margin:8px 0}
+p{margin:0 0 20px;opacity:.85}
+button{font:inherit;font-weight:600;border-radius:8px;border:1px solid;background:Canvas;color:CanvasText;padding:8px 18px;cursor:pointer}
+</style>
+<main>
+<small>ParallelPreview · HTTP 503</small>
+<section role="status"><h1>The preview isn't responding yet</h1>
+<p>The box is running. Retrying the preview without refreshing the review page.</p></section>
+<button type="button">Retry</button>
+</main>
+<script>
+const copy = {
+  en: ["The preview isn't responding yet","The box is running. Retrying the preview without refreshing the review page.","The preview is still unavailable","Retry or ask the original AI conversation to restart the preview. Save any recording before leaving.","Retry"],
+  zh: ["預覽網頁尚未回應","箱子已啟動，預覽服務還沒回應。正在自動重連，只會更新預覽區。","預覽網頁仍無法開啟","已重試 6 次。請按「重新連線」，或回原對話請 AI 重啟預覽服務。若正在錄影，離開前請先儲存。","重新連線"],
+  ja: ["プレビューが応答していません","再接続しています。録画は続きます。","プレビューを開けません","もう一度試すか、元の AI チャットで再起動を依頼してください。移動する前に録画を保存してください。","再試行"],
+  ko: ["미리보기가 아직 응답하지 않습니다","다시 연결하고 있습니다. 녹화는 계속됩니다.","미리보기를 열 수 없습니다","다시 시도하거나 원래 AI 대화에서 미리보기 재시작을 요청하세요. 나가기 전에 녹화를 저장하세요.","다시 시도"],
+  vi: ["Trang xem trước chưa phản hồi","Đang kết nối lại. Quá trình ghi vẫn tiếp tục.","Chưa thể mở bản xem trước","Hãy thử lại hoặc yêu cầu AI khởi động lại bản xem trước trong cuộc trò chuyện ban đầu. Lưu bản ghi trước khi rời đi.","Thử lại"]
+};
+const lang = navigator.language.split("-")[0];
+const words = copy[lang] || copy.en;
+document.documentElement.lang = copy[lang] ? lang : "en";
+const title = document.querySelector("h1"), info = document.querySelector("p");
+const button = document.querySelector("button");
+title.textContent = words[0];
+info.textContent = words[1];
+button.textContent = words[4];
+// Only reload this failed navigation, never the recording page around it.
+button.onclick = () => location.reload();
+async function reconnect() {
+  for (const delay of [2000, 3000, 5000, 8000, 13000, 21000]) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 6000);
+    try {
+      const res = await fetch(location.href, {method:"HEAD",cache:"no-store",redirect:"manual",signal:abort.signal});
+      if (res.ok || res.type === "opaqueredirect" || res.status === 405) {
+        location.reload();
+        return;
+      }
+    } catch {} finally { clearTimeout(timer); }
+  }
+  title.textContent = words[2];
+  info.textContent = words[3];
+}
+reconnect();
+</script>
+</html>

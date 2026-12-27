@@ -1,0 +1,6 @@
+.parallelsandbox-workspace { display:flex; flex-direction:column; height:100%; min-height:0; color:var(--foreground); background:var(--background); }
+/* Some app shells bundle an earlier copy of this plugin's public page and product.css, which still carry two bottom paddings
+   (1.25rem plus the safe area outside the list), and the host app's home container pads the safe area again. Both cut the list off above the
+   safe area, so they are reset to 0 here; the list should extend into the safe area, which is padded inside the list's scroll area instead (BoxesPage). */
+.parallelsandbox-workspace main > div { padding-bottom:0; }
+.app-home-scroll:has(.parallelsandbox-workspace) { padding-bottom:0; }

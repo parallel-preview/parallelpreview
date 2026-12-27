@@ -1,0 +1,608 @@
+package boxes
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// persist.go — per-account persistent folders (sandbox_start { persist: ["<name>"] }).
+//
+// Each account can have named folders that are mounted at /persist/<name> when a box starts; the data survives the box
+// stopping and is mounted again on the next start (e.g. Chrome's login data).
+// The content is one tar.gz in the artifact bucket under tenants/<account>/persist/<name>/ (counts toward storage, deleted with
+// the account); the box downloads and uploads it itself through URLs presigned by control (boxd exec runs
+// persistRestoreScript and persistSaveScript), without going through control.
+//
+//   - Attach: restored at claim time (before the state turns ready); a folder is attached to one box at a time and can be
+//     attached elsewhere only after that box ends. When boxd restarts and the box is claimed again, folders already attached
+//     to this box are not restored again (the copy in the box is newer).
+//   - Save: on sandbox_stop and before freezing (if changed, programs holding files in the folder are first allowed to exit
+//     cleanly), and on POST /v1/boxes/{id}/persist/{name}/save (as is; programs still writing files should be closed first).
+//     If no file name, size or modification time in the folder changed, nothing is uploaded and no program is stopped.
+//   - A frozen box reclaimed by the idle rule, or interrupted (machine lost): it cannot be saved; the last saved copy remains
+//     (a box is always saved before freezing).
+//
+// Transfers go from the box to S3 in the same region: the host sends them by the normal route (boxes with a fixed egress
+// bypass the gateway too), so they are not counted as egress traffic; storage is billed as artifact_storage.
+
+const (
+	persistRoot = "/persist"
+	// maxPersistPerBox: the most folders one box can attach.
+	maxPersistPerBox = 4
+	// persistMaxBytes: the largest a saved copy (tar.gz) may be; larger content is not saved (the old copy is kept) and the user
+	// is told to clean up.
+	persistMaxBytes int64 = 4 << 30
+	// persistTransferTimeout: the longest a folder restore or save may take (4 GiB takes a few minutes on a box's network).
+	persistTransferTimeout = 30 * time.Minute
+)
+
+var persistNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+
+// CleanPersist validates sandbox_start's persist: names are lowercase letters, digits, - and _ (at most 48 characters),
+// duplicates are removed, at most maxPersistPerBox names.
+func CleanPersist(names []string) ([]string, error) {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if !persistNameRe.MatchString(n) {
+			return nil, fmt.Errorf("persist names are lowercase letters, digits, - and _ (at most 48, starting with a letter or digit): %q", n)
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if len(out) > maxPersistPerBox {
+		return nil, fmt.Errorf("a box can attach at most %d persistent folders", maxPersistPerBox)
+	}
+	return out, nil
+}
+
+// PersistKey is the artifact bucket key of a new copy (every save gets a new key; the old one is deleted only after the new
+// one is recorded).
+func PersistKey(tenantID, name string) string {
+	return fmt.Sprintf("tenants/%s/persist/%s/%s-%s.tar.gz", tenantID, name, time.Now().UTC().Format("20060102T150405"), NewID())
+}
+
+// persistInUse turns a *PersistInUseError into a human-readable 409.
+func persistInUse(e *PersistInUseError) error {
+	return userErr(409, "persistent folder %q is attached to box %s; a folder is attached to one box at a time: stop that box, or detach it there with DELETE /v1/boxes/%s/persist/%s", e.Name, e.BoxID, e.BoxID, e.Name)
+}
+
+// checkPersistFree is the pre-start check: none of these folders is attached to another box that has not ended.
+func (s *Service) checkPersistFree(ctx context.Context, tenantID string, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	inUse, err := s.store.PersistInUse(ctx, tenantID, names)
+	if err != nil {
+		return err
+	}
+	if inUse != nil {
+		return persistInUse(inUse)
+	}
+	return nil
+}
+
+// boxResourceError: a resource the box needs (persistent folder, fixed egress) could not be attached at claim time. boxd has
+// already received its config, so the box cannot go back to the warm pool; the start fails as a whole and the reason is
+// returned to the caller as is, without retrying on another box (it would fail the same way). Exception: a fixed egress that
+// cannot attach on that host (egressHostError) retries the start on another host.
+type boxResourceError struct{ err error }
+
+func (e *boxResourceError) Error() string { return e.err.Error() }
+func (e *boxResourceError) Unwrap() error { return e.err }
+
+// resourceUserErr is the error returned to the caller when a resource fails to attach at start: errors already meant for
+// people (409 in use, 413 too large) are returned as is, anything else is a 502.
+func resourceUserErr(e *boxResourceError) error {
+	var ue *UserError
+	if errors.As(e.err, &ue) {
+		return ue
+	}
+	return userErr(502, "could not set up the box: %v", e.err)
+}
+
+// attachBoxResources attaches the box's fixed egress and persistent folders at claim time (after boxd accepts its config,
+// before the state turns ready).
+func (s *Service) attachBoxResources(ctx context.Context, b *Box) error {
+	if err := s.applyEgress(ctx, b); err != nil {
+		var ue *UserError
+		if errors.As(err, &ue) {
+			return &boxResourceError{fmt.Errorf("dedicated egress: %w", err)}
+		}
+		// Cannot attach on this host (no private IP could be assigned, or hostd does not see it on the interface): the start
+		// retries on another host
+		return &boxResourceError{&egressHostError{HostID: egressPlacement(b), Err: err}}
+	}
+	for _, name := range b.Persist {
+		if _, err := s.attachPersist(ctx, b, name); err != nil {
+			return &boxResourceError{err}
+		}
+	}
+	return nil
+}
+
+// attachPersist attaches a folder to the box and restores its content; a folder already attached to this box is not
+// restored again.
+func (s *Service) attachPersist(ctx context.Context, b *Box, name string) (*PersistFolder, error) {
+	f, already, err := s.store.AttachPersist(ctx, b.TenantID, name, b.ID)
+	var inUse *PersistInUseError
+	if errors.As(err, &inUse) {
+		return nil, persistInUse(inUse)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if already {
+		return f, nil
+	}
+	if err := s.restorePersist(ctx, b, f); err != nil {
+		if derr := s.store.DetachPersist(context.WithoutCancel(ctx), b.TenantID, name, b.ID); derr != nil {
+			log.Printf("[persist] detach %s from %s after a failed restore: %v", name, b.ID, derr)
+		}
+		return nil, fmt.Errorf("restore persistent folder %q into box %s: %w", name, b.ID, err)
+	}
+	log.Printf("[persist] box %s: attached %s (%d bytes saved)", b.ID, name, f.Bytes)
+	return f, nil
+}
+
+// persistRestoreScript restores a folder inside the box: download, verify sha256, extract to staging, and swap in as
+// /persist/<name> (anything already there is replaced entirely; the S3 copy is authoritative). A folder never saved becomes an
+// empty folder. Staging lives under /persist so the swap is a rename within one file system.
+const persistRestoreScript = `set -euo pipefail
+dir="/persist/$PSBX_PERSIST_NAME"
+mkdir -p /persist
+chmod 0755 /persist
+stage=$(mktemp -d "/persist/.restore-$PSBX_PERSIST_NAME.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/new"
+if [ -n "${PSBX_PERSIST_URL:-}" ]; then
+  curl -fsS --retry 3 --retry-delay 2 --max-time 1800 -o "$stage/a.tgz" "$PSBX_PERSIST_URL"
+  echo "$PSBX_PERSIST_SHA256  $stage/a.tgz" | sha256sum -c --quiet -
+  tar -xzf "$stage/a.tgz" -C "$stage/new"
+  rm -f "$stage/a.tgz"
+fi
+if [ -e "$dir" ] || [ -L "$dir" ]; then mv "$dir" "$stage/old"; fi
+mv "$stage/new" "$dir"
+printf '{"bytes":%s}\n' "$(du -sb "$dir" | cut -f1)"
+`
+
+// persistSaveScript saves a folder inside the box: compute the manifest (if unchanged, upload nothing and stop no program);
+// if changed and quiesce is requested, first make programs holding files inside exit (SIGTERM, then SIGKILL if still alive
+// after 20 seconds) and recompute the manifest; pack as tar.gz, upload to the presigned URL, and print sha256, size and
+// manifest.
+const persistSaveScript = `set -euo pipefail
+dir="/persist/$PSBX_PERSIST_NAME"
+if [ ! -d "$dir" ]; then echo '{"missing":true}'; exit 0; fi
+manifest() { (cd "$dir" && find . -printf '%P\t%y\t%s\t%T@\t%m\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
+holders() {
+  local p pid l t
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ "$pid" = "$$" ] && continue
+    for l in "$p/cwd" "$p"/fd/*; do
+      t=$(readlink "$l" 2>/dev/null) || continue
+      case "$t" in "$dir" | "$dir"/*) echo "$pid"; break ;; esac
+    done
+  done
+}
+m=$(manifest)
+if [ "${PSBX_PERSIST_IF_CHANGED:-}" = 1 ] && [ "$m" = "${PSBX_PERSIST_MANIFEST:-}" ]; then
+  printf '{"unchanged":true,"manifest":"%s"}\n' "$m"
+  exit 0
+fi
+if [ "${PSBX_PERSIST_QUIESCE:-}" = 1 ]; then
+  pids=$(holders | sort -u | tr '\n' ' ')
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      left=""
+      # processes that exited but were not reaped yet (zombies) count as gone
+      for pid in $pids; do
+        st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1) || st=""
+        [ -n "$st" ] && [ "$st" != Z ] && left="$left $pid"
+      done
+      [ -z "$left" ] && break
+      sleep 0.5
+    done
+    # shellcheck disable=SC2086
+    [ -z "$left" ] || kill -KILL $left 2>/dev/null || true
+    m=$(manifest)
+  fi
+fi
+stage=$(mktemp -d "/persist/.save-$PSBX_PERSIST_NAME.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+set +e
+# Chromium's SingletonLock/SingletonCookie/SingletonSocket point at the box that wrote them (hostname-pid, a socket in /tmp)
+# and remain even after a clean exit; if saved, Chromium in the next box treats the profile as in use by another computer
+# and refuses to open it: exclude them
+tar -C "$dir" -I 'gzip -1' -cf "$stage/a.tgz" --warning=no-file-changed --warning=no-file-removed \
+  --exclude=SingletonLock --exclude=SingletonCookie --exclude=SingletonSocket .
+rc=$?
+set -e
+# 1 means files changed while packing (a program is still open): the archive is still usable
+[ "$rc" -le 1 ] || exit "$rc"
+bytes=$(stat -c %s "$stage/a.tgz")
+if [ "$bytes" -gt "$PSBX_PERSIST_MAX" ]; then printf '{"tooLarge":true,"bytes":%s}\n' "$bytes"; exit 0; fi
+sha=$(sha256sum "$stage/a.tgz" | cut -d' ' -f1)
+curl -fsS --retry 3 --retry-delay 2 --max-time 1800 -X PUT -T "$stage/a.tgz" "$PSBX_PERSIST_URL" >/dev/null
+printf '{"sha256":"%s","bytes":%s,"manifest":"%s"}\n' "$sha" "$bytes" "$m"
+`
+
+// persistExec runs control's own command inside the box (not an agent step, not recorded, runs even while a person has taken
+// over) and decodes the JSON on the last output line.
+func (s *Service) persistExec(ctx context.Context, b *Box, script, note string, env map[string]string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, persistTransferTimeout+time.Minute)
+	defer cancel()
+	req := ExecRequest{Cmd: script, Env: env, TimeoutSec: int(persistTransferTimeout.Seconds()), Note: note, ReadOnly: true}
+	if !slices.Contains(b.BoxdFeatures, FeatureExecReadOnly) {
+		req.ReadOnly = false
+	}
+	res, err := s.boxd.Exec(ctx, b, b.BoxToken, req)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if res.ExitCode != 0 || res.TimedOut {
+		tail := strings.TrimSpace(res.Stderr)
+		if len(tail) > 400 {
+			tail = tail[len(tail)-400:]
+		}
+		return fmt.Errorf("exit %d (timed out %v): %s", res.ExitCode, res.TimedOut, tail)
+	}
+	if err := json.Unmarshal([]byte(last), out); err != nil {
+		return fmt.Errorf("unexpected output %q: %w", last, err)
+	}
+	return nil
+}
+
+func (s *Service) restorePersist(ctx context.Context, b *Box, f *PersistFolder) error {
+	env := map[string]string{"PSBX_PERSIST_NAME": f.Name}
+	if f.ObjectKey != "" {
+		url, err := s.boxFiles.PresignGet(ctx, f.ObjectKey, persistTransferTimeout)
+		if err != nil {
+			return err
+		}
+		env["PSBX_PERSIST_URL"], env["PSBX_PERSIST_SHA256"] = url, f.SHA256
+	}
+	var out struct {
+		Bytes int64 `json:"bytes"`
+	}
+	return s.persistExec(ctx, b, persistRestoreScript, "Restore persistent folder "+f.Name, env, &out)
+}
+
+// persistSaveMode is how to save: quiesce first makes programs holding files in the folder exit (stopping the box);
+// ifChanged uploads nothing if unchanged.
+type persistSaveMode struct {
+	quiesce   bool
+	ifChanged bool
+}
+
+// savePersist saves one folder in the box as a new copy and returns the saved folder (the existing one if unchanged).
+func (s *Service) savePersist(ctx context.Context, b *Box, name string, mode persistSaveMode) (*PersistFolder, error) {
+	f, err := s.store.GetPersist(ctx, b.TenantID, name)
+	if err != nil {
+		return nil, err
+	}
+	if f.BoxID != b.ID {
+		return nil, ErrPersistNotAttached
+	}
+	key := PersistKey(b.TenantID, name)
+	url, err := s.boxFiles.PresignPut(ctx, key, persistTransferTimeout)
+	if err != nil {
+		return nil, err
+	}
+	env := map[string]string{"PSBX_PERSIST_NAME": name, "PSBX_PERSIST_URL": url, "PSBX_PERSIST_MAX": strconv.FormatInt(persistMaxBytes, 10), "PSBX_PERSIST_MANIFEST": f.Manifest}
+	if mode.quiesce {
+		env["PSBX_PERSIST_QUIESCE"] = "1"
+	}
+	if mode.ifChanged && f.ObjectKey != "" {
+		env["PSBX_PERSIST_IF_CHANGED"] = "1"
+	}
+	var out struct {
+		SHA256    string `json:"sha256"`
+		Bytes     int64  `json:"bytes"`
+		Manifest  string `json:"manifest"`
+		Unchanged bool   `json:"unchanged"`
+		Missing   bool   `json:"missing"`
+		TooLarge  bool   `json:"tooLarge"`
+	}
+	if err := s.persistExec(ctx, b, persistSaveScript, "Save persistent folder "+name, env, &out); err != nil {
+		return nil, fmt.Errorf("save persistent folder %q of box %s: %w", name, b.ID, err)
+	}
+	switch {
+	case out.Unchanged:
+		return f, nil
+	case out.Missing:
+		// The folder was deleted: treat it as empty, so the next attach gets an empty folder (the S3 copy stays until the next
+		// save replaces it)
+		return nil, userErr(409, "/persist/%s no longer exists in box %s, so nothing was saved; the last saved copy is kept", name, b.ID)
+	case out.TooLarge:
+		return nil, userErr(413, "/persist/%s in box %s is %d bytes packed, over the %d byte limit; nothing was saved and the last saved copy is kept", name, b.ID, out.Bytes, persistMaxBytes)
+	}
+	old, err := s.store.CommitPersistSave(ctx, b.TenantID, name, b.ID, key, out.SHA256, out.Manifest, out.Bytes)
+	if err != nil {
+		_ = s.artifacts.Delete(context.WithoutCancel(ctx), key)
+		return nil, err
+	}
+	if old != "" && old != key {
+		if err := s.artifacts.Delete(context.WithoutCancel(ctx), old); err != nil {
+			log.Printf("[persist] delete the previous copy %s: %v", old, err)
+		}
+	}
+	log.Printf("[persist] box %s: saved %s (%d bytes)", b.ID, name, out.Bytes)
+	return s.store.GetPersist(ctx, b.TenantID, name)
+}
+
+// savePersistAll saves every folder attached to the box (on stop, before freezing); failures are only logged and do not block
+// stopping or freezing.
+func (s *Service) savePersistAll(ctx context.Context, b *Box, mode persistSaveMode) {
+	list, err := s.store.PersistOfBox(ctx, b.ID)
+	if err != nil {
+		log.Printf("[persist] folders of %s: %v", b.ID, err)
+		return
+	}
+	for _, f := range list {
+		if _, err := s.savePersist(ctx, b, f.Name, mode); err != nil {
+			log.Printf("[persist] box %s: %v", b.ID, err)
+		}
+	}
+}
+
+// detachPersistAll is cleanup when a box ends: detaches all its folders (saving already happened on stop).
+func (s *Service) detachPersistAll(ctx context.Context, b *Box) {
+	if err := s.store.DetachAllPersist(ctx, b.ID); err != nil {
+		log.Printf("[persist] detach the folders of %s: %v", b.ID, err)
+	}
+}
+
+// PersistView is one folder in GET /v1/persist and sandbox_status.
+type PersistView struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Bytes   int64  `json:"bytes"`
+	SavedAt string `json:"savedAt,omitempty"`
+	BoxID   string `json:"boxId,omitempty"`
+}
+
+func (s *Service) persistView(ctx context.Context, f *PersistFolder) PersistView {
+	v := PersistView{Name: f.Name, Path: persistRoot + "/" + f.Name, Bytes: f.Bytes}
+	if f.SavedAt != nil {
+		v.SavedAt = f.SavedAt.UTC().Format(time.RFC3339)
+	}
+	if id, err := activeBoxOf(ctx, s.store.db, f.BoxID); err == nil {
+		v.BoxID = id
+	}
+	return v
+}
+
+// ListPersistFolders serves GET /v1/persist.
+func (s *Service) ListPersistFolders(ctx context.Context, tenantID string) ([]PersistView, error) {
+	list, err := s.store.ListPersist(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := []PersistView{}
+	for _, f := range list {
+		out = append(out, s.persistView(ctx, f))
+	}
+	return out, nil
+}
+
+// BoxPersist returns the folders attached to the box (for sandbox_status).
+func (s *Service) BoxPersist(ctx context.Context, b *Box) []PersistView {
+	if len(b.Persist) == 0 {
+		return nil
+	}
+	out := []PersistView{}
+	for _, name := range b.Persist {
+		f, err := s.store.GetPersist(ctx, b.TenantID, name)
+		if err != nil {
+			continue
+		}
+		out = append(out, s.persistView(ctx, f))
+	}
+	return out
+}
+
+// DeletePersistFolder serves DELETE /v1/persist/{name}: deletes the folder together with its saved content.
+func (s *Service) DeletePersistFolder(ctx context.Context, tenantID, name string) error {
+	if !persistNameRe.MatchString(name) {
+		return ErrNotFound
+	}
+	key, err := s.store.DeletePersist(ctx, tenantID, name)
+	var inUse *PersistInUseError
+	if errors.As(err, &inUse) {
+		return persistInUse(inUse)
+	}
+	if err != nil {
+		return err
+	}
+	if key != "" {
+		if err := s.artifacts.Delete(ctx, key); err != nil {
+			log.Printf("[persist] delete %s: %v", key, err)
+		}
+	}
+	return nil
+}
+
+// AttachPersistToBox serves POST /v1/boxes/{id}/persist/{name}: attaches a folder to a running box (restored to
+// /persist/<name>).
+func (s *Service) AttachPersistToBox(ctx context.Context, b *Box, name string) (PersistView, error) {
+	names, err := CleanPersist([]string{name})
+	if err != nil {
+		return PersistView{}, userErr(400, "%v", err)
+	}
+	name = names[0]
+	if err := s.ready(ctx, b); err != nil {
+		return PersistView{}, err
+	}
+	if !slices.Contains(b.Persist, name) && len(b.Persist) >= maxPersistPerBox {
+		return PersistView{}, userErr(400, "a box can attach at most %d persistent folders", maxPersistPerBox)
+	}
+	f, err := s.attachPersist(ctx, b, name)
+	if err != nil {
+		return PersistView{}, err
+	}
+	if err := s.store.AddBoxPersist(ctx, b.ID, name); err != nil {
+		return PersistView{}, err
+	}
+	return s.persistView(ctx, f), nil
+}
+
+// SavePersistOfBox serves POST /v1/boxes/{id}/persist/{name}/save: saves now (programs using the folder should be closed
+// first so the saved copy is complete).
+func (s *Service) SavePersistOfBox(ctx context.Context, b *Box, name string) (PersistView, error) {
+	if err := s.ready(ctx, b); err != nil {
+		return PersistView{}, err
+	}
+	f, err := s.savePersist(ctx, b, name, persistSaveMode{ifChanged: true})
+	if errors.Is(err, ErrPersistNotAttached) || errors.Is(err, ErrNotFound) {
+		return PersistView{}, userErr(404, "persistent folder %q is not attached to box %s", name, b.ID)
+	}
+	if err != nil {
+		return PersistView{}, err
+	}
+	return s.persistView(ctx, f), nil
+}
+
+// DetachPersistFromBox serves DELETE /v1/boxes/{id}/persist/{name}: saves, detaches, and deletes the copy in the box (it can
+// then be attached to another box).
+func (s *Service) DetachPersistFromBox(ctx context.Context, b *Box, name string) (PersistView, error) {
+	if err := s.ready(ctx, b); err != nil {
+		return PersistView{}, err
+	}
+	f, err := s.savePersist(ctx, b, name, persistSaveMode{quiesce: true, ifChanged: true})
+	if errors.Is(err, ErrPersistNotAttached) || errors.Is(err, ErrNotFound) {
+		return PersistView{}, userErr(404, "persistent folder %q is not attached to box %s", name, b.ID)
+	}
+	if err != nil {
+		return PersistView{}, err
+	}
+	if err := s.store.DetachPersist(ctx, b.TenantID, name, b.ID); err != nil {
+		return PersistView{}, err
+	}
+	if err := s.store.RemoveBoxPersist(ctx, b.ID, name); err != nil {
+		return PersistView{}, err
+	}
+	var out struct{}
+	if err := s.persistExec(ctx, b, `rm -rf "/persist/$PSBX_PERSIST_NAME"; echo '{}'`, "Detach persistent folder "+name, map[string]string{"PSBX_PERSIST_NAME": name}, &out); err != nil {
+		log.Printf("[persist] remove /persist/%s from %s: %v", name, b.ID, err)
+	}
+	f.BoxID = ""
+	return s.persistView(ctx, f), nil
+}
+
+// PutPersistContent serves PUT /v1/persist/{name}/content: replaces the folder's content directly, without a box (tar.gz whose
+// top level is the folder's contents), for migrating existing data. Rejected while the folder is attached to a box that has
+// not ended. The body is first written to a temp file (to compute sha256 and size), then uploaded to S3.
+func (s *Service) PutPersistContent(ctx context.Context, tenantID, name string, body io.Reader) (PersistView, error) {
+	names, err := CleanPersist([]string{name})
+	if err != nil {
+		return PersistView{}, userErr(400, "%v", err)
+	}
+	name = names[0]
+	if inUse, err := s.store.PersistInUse(ctx, tenantID, names); err != nil {
+		return PersistView{}, err
+	} else if inUse != nil {
+		return PersistView{}, persistInUse(inUse)
+	}
+	tmp, err := os.CreateTemp("", "persist-*.tar.gz")
+	if err != nil {
+		return PersistView{}, err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, persistMaxBytes+1))
+	if err != nil {
+		return PersistView{}, err
+	}
+	if n > persistMaxBytes {
+		return PersistView{}, userErr(413, "content is over the %d byte limit", persistMaxBytes)
+	}
+	if n < 2 {
+		return PersistView{}, userErr(400, "content must be a gzip-compressed tar archive")
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return PersistView{}, err
+	}
+	magic := make([]byte, 2)
+	if _, err := io.ReadFull(tmp, magic); err != nil || magic[0] != 0x1f || magic[1] != 0x8b {
+		return PersistView{}, userErr(400, "content must be a gzip-compressed tar archive")
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return PersistView{}, err
+	}
+	key := PersistKey(tenantID, name)
+	if err := s.putPersistObject(ctx, key, tmp, n); err != nil {
+		return PersistView{}, err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	old, err := s.store.ImportPersist(ctx, tenantID, name, key, sum, n)
+	var inUse *PersistInUseError
+	if errors.As(err, &inUse) {
+		_ = s.artifacts.Delete(context.WithoutCancel(ctx), key)
+		return PersistView{}, persistInUse(inUse)
+	}
+	if err != nil {
+		_ = s.artifacts.Delete(context.WithoutCancel(ctx), key)
+		return PersistView{}, err
+	}
+	if old != "" {
+		if err := s.artifacts.Delete(context.WithoutCancel(ctx), old); err != nil {
+			log.Printf("[persist] delete the previous copy %s: %v", old, err)
+		}
+	}
+	log.Printf("[persist] tenant %s: imported %s (%d bytes)", tenantID, name, n)
+	f, err := s.store.GetPersist(ctx, tenantID, name)
+	if err != nil {
+		return PersistView{}, err
+	}
+	return s.persistView(ctx, f), nil
+}
+
+// PersistContentURL serves GET /v1/persist/{name}/content: a download URL (valid one hour) for the folder's current copy.
+func (s *Service) PersistContentURL(ctx context.Context, tenantID, name string) (string, time.Time, error) {
+	f, err := s.store.GetPersist(ctx, tenantID, name)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if f.ObjectKey == "" {
+		return "", time.Time{}, userErr(404, "persistent folder %q has not been saved yet", name)
+	}
+	return s.presignGetUntil(ctx, f.ObjectKey, time.Hour)
+}
+
+// persistObjectPutter is artifact storage that can stream an upload from a file (S3Artifacts); test fakes without it read the
+// whole file and Put it.
+type persistObjectPutter interface {
+	PutStream(ctx context.Context, key, contentType string, body io.ReadSeeker, size int64) error
+}
+
+func (s *Service) putPersistObject(ctx context.Context, key string, f *os.File, size int64) error {
+	if p, ok := s.artifacts.(persistObjectPutter); ok {
+		return p.PutStream(ctx, key, "application/gzip", f, size)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	return s.artifacts.Put(ctx, key, "application/gzip", raw)
+}

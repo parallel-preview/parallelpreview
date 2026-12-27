@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ParallelPreview</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #ffffff; --fg: #151713; --muted: #5c615a; --line: #e3e5e0;
+    --accent: #151713; --on-accent: #ffffff;
+    --wait: #2f5884; --ok: #1f7a4d; --warn: #8a5a00;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #212321; --fg: #f1f2ef; --muted: #a9ada6; --line: #3a3d39;
+    --accent: #f1f2ef; --on-accent: #151713;
+    --wait: #94bbe9; --ok: #63d09a; --warn: #e6b45c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "PingFang TC", "Hiragino Sans", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans TC", "Noto Sans KR", sans-serif; color: var(--fg); }
+  [hidden] { display: none !important; }
+  .card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; background: var(--bg); }
+  .top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); }
+  .status { flex: 1; min-width: 0; font-weight: 600; }
+  .brand { flex: none; color: var(--muted); font-size: 12px; }
+  .card[data-tone="ok"] .dot { background: var(--ok); }
+  .card[data-tone="warn"] .dot { background: var(--warn); }
+  .card[data-tone="muted"] .dot { background: var(--muted); }
+  .what { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .hint { margin: 0; color: var(--muted); font-size: 13px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { appearance: none; min-height: 40px; padding: 8px 16px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { opacity: .88; }
+  button:focus-visible { outline: 2px solid var(--wait); outline-offset: 2px; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<main class="card" id="card" data-phase="loading" data-tone="wait">
+  <div class="top">
+    <span class="dot" aria-hidden="true"></span>
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+    <span class="brand">ParallelPreview</span>
+  </div>
+  <p class="what" id="what" hidden></p>
+  <div class="actions" id="actions">
+    <button id="open" type="button" hidden></button>
+    <button id="send" type="button" hidden></button>
+  </div>
+  <p class="hint" id="hint"></p>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  // Feedback card embedded in the AI conversation (MCP Apps): after the person presses "Ask AI to fix" on the handover page, this card
+  // posts a sentence back into the conversation and the AI goes on to read the feedback and make the next version.
+  // Both the state and the sentence to post come from control (server/boxes/feedback_card.go); the card never touches the report itself.
+  var COPY = {
+    en: {
+      open: { review: 'Open test build', design: 'Open design' },
+      send: 'Send my feedback to the AI',
+      loading: ['Getting it ready…', ''],
+      waiting: {
+        review: ['Ready for you to try', 'Try it, then press "Ask AI to fix". While this conversation is open, your feedback comes in here by itself.'],
+        design: ['Ready for you to look at', 'Point at what to change, then press "Ask AI to fix". While this conversation is open, your feedback comes in here by itself.']
+      },
+      pending: ['Feedback received', 'Sending it to this conversation…'],
+      sent: ['Feedback sent to this conversation', 'The AI reads it next; this card updates when it does.'],
+      manual: ['One more step: send it to this conversation', 'This chat did not let the card send it automatically. Press the button.'],
+      delivered: ['The AI has your feedback', 'It is making the next version, which will show up in this conversation.'],
+      done: ['Reviewed, passed', 'You marked this version as passed.'],
+      superseded: ['A newer version is ready', 'Use the newest card in this conversation.'],
+      ended: ['This one has ended', ''],
+      expired: ['This card has expired', 'Ask the AI to hand it over again.'],
+      offline: ['Ready for you to try', 'Try it, then press "Ask AI to fix". This card cannot connect right now; once it does, your feedback comes in here by itself.']
+    },
+    'zh-Hant': {
+      open: { review: '打開測試版', design: '打開設計' },
+      send: '把回饋送給 AI',
+      loading: ['準備中…', ''],
+      waiting: {
+        review: ['可以試用了', '試用後按「交給 AI 改」。這個對話開著時，回饋會自動送進來。'],
+        design: ['可以看了', '指出要改的地方，按「交給 AI 改」。這個對話開著時，回饋會自動送進來。']
+      },
+      pending: ['收到你的回饋', '正在送回這個對話…'],
+      sent: ['回饋已送回這個對話', 'AI 讀到後，這張卡會更新。'],
+      manual: ['還差一步：送進這個對話', '這個對話沒讓卡片自動送出，按一下按鈕就好。'],
+      delivered: ['AI 收到你的回饋了', '正在做下一版，做好會出現在這個對話。'],
+      done: ['已驗完，通過', '你已經把這一版標成通過。'],
+      superseded: ['有更新的版本', '請用這個對話裡最新的那張卡。'],
+      ended: ['這一輪已結束', ''],
+      expired: ['這張卡已過期', '請 AI 再交一次。'],
+      offline: ['可以試用了', '試用後按「交給 AI 改」。這張卡暫時連不上，連上後回饋會自動送進來。']
+    },
+    ja: {
+      open: { review: 'テスト版を開く', design: 'デザインを開く' },
+      send: 'フィードバックを AI に送る',
+      loading: ['準備しています…', ''],
+      waiting: {
+        review: ['試せるようになりました', '試して「AI に修正を依頼」を押してください。この会話が開いている間、フィードバックは自動でここに届きます。'],
+        design: ['確認できるようになりました', '直したいところを指して「AI に修正を依頼」を押してください。この会話が開いている間、フィードバックは自動でここに届きます。']
+      },
+      pending: ['フィードバックを受け取りました', 'この会話に送っています…'],
+      sent: ['この会話にフィードバックを送りました', 'AI が読むと、このカードが更新されます。'],
+      manual: ['あと一歩：この会話に送ってください', 'この会話ではカードが自動で送れませんでした。ボタンを押してください。'],
+      delivered: ['AI にフィードバックが届きました', '次のバージョンを作っています。できたらこの会話に表示されます。'],
+      done: ['確認済み・合格', 'このバージョンを合格にしました。'],
+      superseded: ['新しいバージョンがあります', 'この会話の最新のカードを使ってください。'],
+      ended: ['このラウンドは終了しました', ''],
+      expired: ['このカードは期限切れです', 'AI にもう一度渡してもらってください。'],
+      offline: ['試せるようになりました', '試して「AI に修正を依頼」を押してください。このカードは今つながっていません。つながると、フィードバックは自動でここに届きます。']
+    },
+    ko: {
+      open: { review: '테스트 버전 열기', design: '디자인 열기' },
+      send: '피드백을 AI에게 보내기',
+      loading: ['준비 중…', ''],
+      waiting: {
+        review: ['체험할 준비가 됐어요', '체험해 보고 ‘AI에게 수정 요청’을 눌러 주세요. 이 대화가 열려 있는 동안 피드백이 알아서 여기로 들어와요.'],
+        design: ['확인할 준비가 됐어요', '바꿀 곳을 가리키고 ‘AI에게 수정 요청’을 눌러 주세요. 이 대화가 열려 있는 동안 피드백이 알아서 여기로 들어와요.']
+      },
+      pending: ['피드백을 받았어요', '이 대화로 보내는 중…'],
+      sent: ['이 대화로 피드백을 보냈어요', 'AI가 읽으면 이 카드가 업데이트돼요.'],
+      manual: ['한 단계 남았어요: 이 대화로 보내 주세요', '이 대화에서는 카드가 자동으로 보내지 못했어요. 버튼을 눌러 주세요.'],
+      delivered: ['AI가 피드백을 받았어요', '다음 버전을 만들고 있어요. 완성되면 이 대화에 나타나요.'],
+      done: ['검수 완료, 통과', '이 버전을 통과로 표시했어요.'],
+      superseded: ['새 버전이 있어요', '이 대화의 가장 최근 카드를 사용해 주세요.'],
+      ended: ['이번 라운드는 끝났어요', ''],
+      expired: ['이 카드는 만료됐어요', 'AI에게 다시 전달해 달라고 해 주세요.'],
+      offline: ['체험할 준비가 됐어요', '체험해 보고 ‘AI에게 수정 요청’을 눌러 주세요. 지금은 이 카드가 연결되지 않아요. 연결되면 피드백이 알아서 여기로 들어와요.']
+    },
+    vi: {
+      open: { review: 'Mở bản thử nghiệm', design: 'Mở thiết kế' },
+      send: 'Gửi phản hồi cho AI',
+      loading: ['Đang chuẩn bị…', ''],
+      waiting: {
+        review: ['Sẵn sàng để bạn dùng thử', 'Dùng thử rồi nhấn “Nhờ AI sửa”. Khi cuộc trò chuyện này đang mở, phản hồi sẽ tự vào đây.'],
+        design: ['Sẵn sàng để bạn xem', 'Chỉ vào chỗ cần sửa rồi nhấn “Nhờ AI sửa”. Khi cuộc trò chuyện này đang mở, phản hồi sẽ tự vào đây.']
+      },
+      pending: ['Đã nhận phản hồi', 'Đang gửi vào cuộc trò chuyện này…'],
+      sent: ['Đã gửi phản hồi vào cuộc trò chuyện này', 'AI sẽ đọc tiếp; thẻ này sẽ cập nhật khi AI đọc xong.'],
+      manual: ['Còn một bước: gửi vào cuộc trò chuyện này', 'Cuộc trò chuyện này không cho thẻ tự gửi. Hãy nhấn nút.'],
+      delivered: ['AI đã nhận phản hồi của bạn', 'AI đang làm phiên bản tiếp theo, xong sẽ hiện trong cuộc trò chuyện này.'],
+      done: ['Đã kiểm tra, đạt', 'Bạn đã đánh dấu phiên bản này là đạt.'],
+      superseded: ['Đã có phiên bản mới hơn', 'Hãy dùng thẻ mới nhất trong cuộc trò chuyện này.'],
+      ended: ['Lượt này đã kết thúc', ''],
+      expired: ['Thẻ này đã hết hạn', 'Hãy nhờ AI bàn giao lại.'],
+      offline: ['Sẵn sàng để bạn dùng thử', 'Dùng thử rồi nhấn “Nhờ AI sửa”. Thẻ này tạm thời chưa kết nối được; khi kết nối lại, phản hồi sẽ tự vào đây.']
+    }
+  };
+
+  var el = {
+    card: document.getElementById('card'), status: document.getElementById('status'), what: document.getElementById('what'),
+    open: document.getElementById('open'), send: document.getElementById('send'), hint: document.getElementById('hint'),
+    actions: document.getElementById('actions')
+  };
+  var lang = pickLang(navigator.language);
+  var card = null;        // {api, token, kind, openUrl, what}
+  var view = { phase: 'loading' };
+  var timer = 0, busy = false, failures = 0, stopped = false;
+  var instance = randomId();
+  var autoSent = {};      // report ids this card has already sent automatically (hosts without ChatGPT's follow-up get one automatic send per report)
+
+  // If there is a COPY for the locale's primary subtag (vi-VN -> vi), use it; all Chinese gets Traditional Chinese, and anything
+  // unrecognized gets English (same as Normalize in server/lang).
+  function pickLang(locale) {
+    var primary = String(locale || '').trim().toLowerCase().split(/[-_,;]/)[0];
+    if (primary === 'zh') return 'zh-Hant';
+    return Object.prototype.hasOwnProperty.call(COPY, primary) ? primary : 'en';
+  }
+  function randomId() {
+    var bytes = new Uint8Array(12), out = '';
+    crypto.getRandomValues(bytes);
+    for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
+    return out;
+  }
+
+  // ---- Host (MCP Apps postMessage bridge; ChatGPT also has window.openai) ----
+  var rpcSeq = 0, rpcWaiting = {};
+  function post(message) { window.parent.postMessage(message, '*'); }
+  function rpc(method, params, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var id = ++rpcSeq;
+      var t = setTimeout(function () { delete rpcWaiting[id]; reject(new Error(method + ' timed out')); }, timeoutMs);
+      rpcWaiting[id] = { resolve: resolve, reject: reject, timer: t };
+      post({ jsonrpc: '2.0', id: id, method: method, params: params });
+    });
+  }
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent) return;
+    var m = event.data;
+    if (!m || m.jsonrpc !== '2.0') return;
+    if (m.id !== undefined && !m.method) {
+      var waiting = rpcWaiting[m.id];
+      if (!waiting) return;
+      clearTimeout(waiting.timer);
+      delete rpcWaiting[m.id];
+      if (m.error) waiting.reject(new Error(m.error.message || 'request refused'));
+      else waiting.resolve(m.result || {});
+      return;
+    }
+    if (m.method === 'ui/notifications/tool-result') adopt(m.params);
+    else if (m.method === 'ui/notifications/host-context-changed') applyContext(m.params);
+    else if (m.method === 'ui/resource-teardown' || m.method === 'ping') post({ jsonrpc: '2.0', id: m.id, result: {} });
+  });
+  function applyContext(context) {
+    if (!context) return;
+    if (context.locale) { lang = pickLang(context.locale); render(); }
+    if (context.theme) document.documentElement.dataset.theme = context.theme === 'dark' ? 'dark' : 'light';
+  }
+  function fromOpenAI() {
+    var o = window.openai;
+    if (!o) return;
+    applyContext({ locale: o.locale, theme: o.theme });
+    if (o.toolResponseMetadata) adopt({ _meta: o.toolResponseMetadata });
+  }
+  window.addEventListener('openai:set_globals', fromOpenAI);
+
+  function adopt(result) {
+    var meta = result && result._meta && result._meta['parallelsandbox/card'];
+    if (!meta || !meta.token || !meta.api) return;
+    if (card && card.token === meta.token) return;
+    card = meta;
+    view = { phase: 'waiting' };
+    render();
+    poll();
+  }
+
+  // followUp: the host's interface for a program to continue the conversation (ChatGPT's window.openai.sendFollowUpMessage). Other
+  // hosts use MCP Apps' ui/message,
+  // and Claude requires messages to be sent on a person's action, never resent by the program: this card sends each report
+  // automatically only once; after that it leaves a button for the person to press.
+  function followUp() {
+    var o = window.openai;
+    return !!(o && typeof o.sendFollowUpMessage === 'function');
+  }
+  function mayAutoSend(reports) {
+    if (followUp()) return true;
+    return (reports || []).some(function (id) { return !autoSent[id]; });
+  }
+  function deliver(text) {
+    var o = window.openai;
+    if (followUp()) return Promise.resolve(o.sendFollowUpMessage({ prompt: text, scrollToBottom: true }));
+    return rpc('ui/message', { role: 'user', content: [{ type: 'text', text: text }] }, 15000).then(function (r) {
+      if (r && r.isError) throw new Error('the host refused the message');
+    });
+  }
+  function openLink(url) {
+    var o = window.openai;
+    if (o && typeof o.openExternal === 'function') { o.openExternal({ href: url, redirectUrl: false }); return; }
+    rpc('ui/open-link', { url: url }, 5000).catch(function () { window.open(url, '_blank', 'noopener'); });
+  }
+
+  // ---- control ----
+  function api(path, body) {
+    body.t = card.token; body.instance = instance; body.lang = lang;
+    return fetch(card.api + '/v1/feedback-card/' + path, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(body), cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  }
+  function schedule(seconds) {
+    clearTimeout(timer);
+    if (!stopped) timer = setTimeout(poll, seconds * 1000);
+  }
+  function poll() {
+    clearTimeout(timer);
+    if (!card || stopped) return;
+    fetch(card.api + '/v1/feedback-card?t=' + encodeURIComponent(card.token) + '&instance=' + instance, { cache: 'no-store' }).then(function (r) {
+      if (r.status === 401) { stopped = true; view = { phase: 'expired' }; render(); return null; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (state) {
+      if (!state) return;
+      failures = 0;
+      view = state;
+      if (state.phase === 'closed') stopped = true;
+      if (state.action === 'send' && !busy) {
+        if (mayAutoSend(state.reports)) { render(); sendFeedback(false); return; }
+        view = Object.assign({}, state, { action: 'manual' });
+      }
+      render();
+      schedule(state.pollSec || 5);
+    }).catch(function () {
+      failures++;
+      if (failures >= 4 && view.phase === 'waiting') { view = { phase: 'offline' }; render(); }
+      schedule(Math.min(30, 4 + failures * 2));
+    });
+  }
+  function sendFeedback(manual) {
+    if (busy || !card) return;
+    busy = true;
+    render();
+    api('claim', { manual: manual }).then(function (claim) {
+      if (!claim.granted) return null;
+      if (!manual) (claim.reports || []).forEach(function (id) { autoSent[id] = true; });
+      view = { phase: 'pending', action: 'wait' };
+      render();
+      return deliver(claim.prompt).then(function () {
+        return api('sent', { reports: claim.reports, ok: true });
+      }, function (error) {
+        return api('sent', { reports: claim.reports, ok: false, error: String(error && error.message || error) });
+      });
+    }).catch(function () {}).then(function () {
+      busy = false;
+      poll();
+    });
+  }
+
+  // ---- View ----
+  function render() {
+    var t = COPY[lang], kind = card && card.kind === 'design' ? 'design' : 'review', phase = view.phase, line, tone = 'wait';
+    var manual = view.action === 'manual';
+    switch (phase) {
+      case 'waiting': line = t.waiting[kind]; break;
+      case 'offline': line = t.offline; tone = 'warn'; break;
+      case 'pending': line = manual ? t.manual : t.pending; tone = manual ? 'warn' : 'wait'; break;
+      case 'sent': line = manual ? t.manual : t.sent; tone = manual ? 'warn' : 'ok'; break;
+      case 'delivered': line = t.delivered; tone = 'ok'; break;
+      case 'closed': line = view.reason === 'done' ? t.done : view.reason === 'superseded' ? t.superseded : t.ended; tone = 'muted'; break;
+      case 'expired': line = t.expired; tone = 'muted'; break;
+      default: line = t.loading;
+    }
+    el.card.dataset.phase = phase;
+    el.card.dataset.tone = tone;
+    el.status.textContent = line[0];
+    el.hint.textContent = line[1];
+    el.hint.hidden = !line[1];
+    var trying = phase === 'waiting' || phase === 'offline';
+    el.what.textContent = card && card.what || '';
+    el.what.hidden = !(trying && card && card.what);
+    el.open.textContent = t.open[kind];
+    el.open.hidden = !(trying && card && card.openUrl);
+    el.send.textContent = t.send;
+    el.send.hidden = !manual;
+    el.send.disabled = busy;
+    el.actions.hidden = el.open.hidden && el.send.hidden;
+    notifySize();
+  }
+  el.open.addEventListener('click', function () { if (card && card.openUrl) openLink(card.openUrl); });
+  el.send.addEventListener('click', function () { sendFeedback(true); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+
+  function notifySize() {
+    var height = Math.ceil(el.card.getBoundingClientRect().height);
+    post({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: height } });
+    if (window.openai && typeof window.openai.notifyIntrinsicHeight === 'function') window.openai.notifyIntrinsicHeight(height);
+  }
+  if (window.ResizeObserver) new ResizeObserver(notifySize).observe(el.card);
+
+  if (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark';
+  render();
+  rpc('ui/initialize', { appInfo: { name: 'ParallelPreview feedback card', version: '1' }, appCapabilities: {}, protocolVersion: '2026-01-26' }, 5000).then(function (result) {
+    applyContext(result.hostContext);
+    post({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+  }).catch(function () {});
+  fromOpenAI();
+})();
+</script>
+</body>
+</html>

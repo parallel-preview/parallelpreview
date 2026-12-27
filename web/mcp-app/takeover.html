@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>ParallelPreview takeover</title>
+    <style>@layer theme, base, components, utilities;</style>
+    <style>
+      html, body { margin: 0; padding: 0; background-color: #ffffff; }
+      html.theme-dark, html.theme-dark body { background-color: #222222; }
+      :root { --app-inset-top: 0px; --app-inset-bottom: 0px; --app-inset-left: 0px; --app-inset-right: 0px; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

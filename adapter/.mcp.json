@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "parallelpreview": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "parallelpreview-mcp@0.9.16"
+      ]
+    }
+  }
+}

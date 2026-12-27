@@ -1,0 +1,12 @@
+interface:
+  display_name: "ParallelPreview"
+  short_description: "A row of versions to use"
+  default_prompt: "Use $parallelpreview to build what I describe and hand me a version to try."
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "parallelpreview"
+      description: "ParallelPreview: versions handed to the person to use, talk about and circle, and screen drafts"
+      transport: "streamable_http"
+      url: "https://mcp.parallelpreview.com/mcp"

@@ -1,0 +1,59 @@
+{
+  "name": "parallelpreview-mcp",
+  "version": "0.9.16",
+  "mcpName": "com.parallelpreview/parallelpreview",
+  "description": "ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there. Each time one comes in, your review twin tries it alongside you; to get more people on it, send it out to test with real people and AIs.",
+  "type": "module",
+  "bin": {
+    "parallelpreview-mcp": "index.mjs",
+    "parallelpreview-agent": "feedback-agent.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "tools.json",
+    "oauth.mjs",
+    "server-url.mjs",
+    "claude-channel.mjs",
+    "feedback-relay.mjs",
+    "feedback-hook.mjs",
+    "feedback-hook-settings.mjs",
+    "feedback-install.mjs",
+    "feedback-resume.mjs",
+    "feedback-service.mjs",
+    "feedback-agent.mjs",
+    "twin-capture.mjs",
+    "session-host.mjs",
+    "session-bridge.mjs",
+    "native-claude.mjs",
+    "native-codex.mjs",
+    "native-gemini.mjs",
+    ".claude-plugin",
+    "hooks",
+    ".mcp.json",
+    "skills",
+    "CLAUDE_CHANNEL.md",
+    "CODEX_FEEDBACK.md",
+    "SESSION_FEEDBACK.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "homepage": "https://parallelpreview.com/en/docs/quickstart",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/parallel-preview/parallelpreview.git",
+    "directory": "adapter"
+  },
+  "bugs": {
+    "url": "https://github.com/parallel-preview/parallelpreview/issues"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0"
+  },
+  "scripts": {
+    "test": "node --test *.test.mjs"
+  }
+}

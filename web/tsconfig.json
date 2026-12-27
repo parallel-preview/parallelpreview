@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": false,
+    "types": ["node", "vite/client", "vite-plugin-svgr/client"],
+    "paths": {
+      "@parallelpreview/review": ["../packages/review/src/index.ts"],
+      "@parallelpreview/review/ui": ["../packages/review/src/ui/index.ts"],
+      "@parallelpreview/review/draft-canvas": ["../packages/review/src/draftCanvas/index.ts"],
+      "@parallelpreview/review/capture": ["../packages/review/src/capture.ts"]
+    }
+  },
+  "include": ["src", "app", "mcp-app", "capture"]
+}

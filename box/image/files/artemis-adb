@@ -1,0 +1,6 @@
+#!/bin/bash
+# Android ADB tool layer (google/artemis, models stripped). See /opt/artemis/BOX_TOOL_LAYER.txt
+set -euo pipefail
+export PYTHONPATH=/opt/artemis
+export PYTHONUNBUFFERED=1
+exec /opt/artemis-tools/bin/python /usr/local/lib/artemis-adb.py "$@"

@@ -1,0 +1,20 @@
+{
+ "icon_box_24.svg": {
+  "sha1": "0ad5c561a551",
+  "size": 20,
+  "target": 20,
+  "weight": 1.45
+ },
+ "icon_external_24.svg": {
+  "sha1": "789b09f96b83",
+  "size": 20,
+  "target": 20,
+  "weight": 1.45
+ },
+ "icon_lock_keyboard_24.svg": {
+  "sha1": "54748e11ad63",
+  "size": 20,
+  "target": 20,
+  "weight": 1.45
+ }
+}

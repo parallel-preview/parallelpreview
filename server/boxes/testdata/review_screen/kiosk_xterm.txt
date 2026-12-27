@@ -1,0 +1,19 @@
+listen	8000	200	text/html
+listen	3000	404	text/html; charset=utf-8
+listen	9222	200	text/html; charset=UTF-8
+listen	5173	200	text/html
+listened
+addr	172.16.0.2
+addr	172.17.0.1
+est	74.125.204.188:5228
+est	142.250.21.100:443
+est	34.104.35.123:80
+est	142.250.21.113:443
+est	142.251.90.138:443
+est	127.0.0.1:5173
+est	172.217.115.4:443
+cdp	9222	[ { "description": "", "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@a49e2e3d4addfd84e765b52afe230bedb81096db/inspector.html?ws=127.0.0.1:9222/devtools/page/0193D5BB2AE6F6EA2FF752F643296B62", "id": "0193D5BB2AE6F6EA2FF752F643296B62", "title": "è¨˜å¸³æ¡Œé¢ç‰ˆ", "type": "page", "url": "http://localhost:5173/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/0193D5BB2AE6F6EA2FF752F643296B62" }, { "description": "", "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@a49e2e3d4addfd84e765b52afe230bedb81096db/inspector.html?ws=127.0.0.1:9222/devtools/page/A1F44E6660FBC4171AE1A640AFABF659", "id": "A1F44E6660FBC4171AE1A640AFABF659", "title": "Omnibox Popup", "type": "browser_ui", "url": "chrome://omnibox-popup.top-chrome/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/A1F44E6660FBC4171AE1A640AFABF659" }, { "description": "", "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@a49e2e3d4addfd84e765b52afe230bedb81096db/inspector.html?ws=127.0.0.1:9222/devtools/page/3640EBBF1BB1EBF5F198081B4B54C8F3", "id": "3640EBBF1BB1EBF5F198081B4B54C8F3", "title": "Omnibox Popup", "type": "browser_ui", "url": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/3640EBBF1BB1EBF5F198081B4B54C8F3" } ] 
+cmd	3009	/usr/lib/chromium/chromium --show-component-extension-options --enable-gpu-rasterization --no-default-browser-check --disable-pings --media-router=0 --enable-remote-extensions --load-extension --lang=zh-TW --no-sandbox --kiosk --user-data-dir=/tmp/chrome --remote-debugging-port=9222 http://localhost:5173/ 
+cmd	3314	xterm -T 記帳App 
+win	WM_CLASS(STRING) = "chromium (/tmp/chrome)", "Chromium" 	3009	è¨˜å¸³æ¡Œé¢ç‰ˆ - Chromium 
+win	WM_CLASS(STRING) = "xterm", "XTerm" 	3314	$(B5-D"(BApp 

@@ -1,0 +1,6 @@
+listen	3000	404	text/html; charset=utf-8
+listened
+addr	172.16.0.2
+addr	172.17.0.1
+cmd	3728	xterm -T 記帳App 
+win	WM_CLASS(STRING) = "xterm", "XTerm" 	3728	$(B5-D"(BApp 

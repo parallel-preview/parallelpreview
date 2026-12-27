@@ -1,0 +1,17 @@
+[Unit]
+Description=Session D-Bus for the box display (desktop notifications through dunst; DBUS_SESSION_BUS_ADDRESS is in /etc/profile.d/sandbox.sh)
+After=xvfb.service
+Wants=xvfb.service
+
+[Service]
+Type=simple
+# This bus activates dunst (/usr/share/dbus-1/services/org.knopwob.dunst.service) with the bus's environment: it needs DISPLAY to draw notifications.
+Environment=DISPLAY=:99 HOME=/root
+RuntimeDirectory=sbx-dbus
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/dbus-daemon --config-file=/etc/sbx/dbus-session.conf --address=unix:path=/run/sbx-dbus/bus --nofork --nopidfile --nosyslog
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

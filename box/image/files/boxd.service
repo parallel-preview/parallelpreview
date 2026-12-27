@@ -1,0 +1,27 @@
+[Unit]
+Description=ParallelPreview boxd (box daemon)
+Wants=network-online.target
+After=network-online.target docker.service dnsmasq.service xvfb.service psbx-randr-modekeeper.service sbx-ibus.service sbx-storage.service
+Requires=docker.service dnsmasq.service
+Wants=xvfb.service psbx-randr-modekeeper.service sbx-ibus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/boxd serve
+Restart=always
+RestartSec=2
+Environment=SBX_WORK_DIR=/work
+Environment=SBX_HOSTS=/etc/sbx/hosts
+Environment=SBX_API_PORT=9095
+Environment=SBX_SCENE_PORT=80
+Environment=HOME=/root
+Environment=PATH=/usr/local/go/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LimitNOFILE=65536
+# KillMode=process: when boxd crashes and restarts, systemd stops only boxd itself, not the whole cgroup.
+# With mixed, the dev servers, docker compose and watchers the box owner started with sandbox_exec background
+# would die with it, silently: after boxd restarts the claim and wiring are still there, but scene URLs start returning 502.
+KillMode=process
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

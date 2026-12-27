@@ -1,0 +1,74 @@
+{
+  "lang": "ja",
+  "topic": "クラスと講師の切り替えを追加",
+  "version": 2,
+  "note": "リストの上に「クラス／講師」の切り替えを追加。クラスの中は予約の流れの順番でタブを並べる",
+  "spec": {
+    "boards": [
+      {
+        "title": "外側：リストの上で「クラス／講師」を切り替え",
+        "phones": [
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "サンライズヨガ", "gear": "設定"},
+              {"type": "segment", "items": ["クラス", "講師 5"], "selected": 0, "new": true},
+              {"type": "tabs", "items": ["予約済み 2", "キャンセル待ち 1", "すべて 3"], "selected": 0}
+            ],
+            "notes": [
+              {"text": "一番上に切り替えを追加：クラス／講師、最初はクラス", "new": true},
+              {"text": "講師の数字＝今週クラスがある講師の人数", "new": true},
+              {"text": "下の三つのタブとカードは今のまま"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "サンライズヨガ", "gear": "設定"},
+              {"type": "segment", "items": ["クラス", "講師 5"], "selected": 1, "new": true},
+              {"type": "chips", "items": ["すべて 5", "ハタ 2", "陰ヨガ 1", "空中 2"], "selected": 0, "new": true},
+              {"type": "row", "text": "林先生", "tag": "ハタ", "sub": "水 19:00・残り3席・駅前スタジオ", "new": true, "chevron": true},
+              {"type": "row", "text": "陳先生", "tag": "空中", "sub": "木 20:00・残り5席・駅前スタジオ", "new": true, "chevron": true},
+              {"type": "row", "text": "王先生", "tag": "陰ヨガ", "sub": "金 21:00・残り2席・川沿いスタジオ", "new": true, "chevron": true},
+              {"type": "row", "text": "張先生", "tag": "ハタ", "sub": "土 9:00・残り1席・川沿いスタジオ", "new": true, "chevron": true},
+              {"type": "row", "text": "李先生", "tag": "空中", "sub": "日 10:00・満席・キャンセル待ち可", "new": true, "chevron": true}
+            ],
+            "notes": [
+              {"text": "今週クラスがある講師を、空きが近い順に一覧", "new": true},
+              {"text": "行をタップ → その講師のスケジュールへ直接移動", "new": true},
+              {"text": "お休み中の講師も表示、辞めた講師は出さない"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "朝のハタヨガ", "back": "クラス"},
+              {"type": "sub", "text": "空きがあります"},
+              {"type": "segment", "items": ["紹介", "講師", "時間", "予約"], "selected": 0, "new": true},
+              {"type": "line", "text": "朝のハタヨガ 60分", "bold": true},
+              {"type": "chips", "items": ["月", "水", "金"], "selected": 2, "new": true},
+              {"type": "scribble", "lines": 2},
+              {"type": "picture", "height": 250, "caption": "1／3・タップで拡大", "new": true},
+              {"type": "picture", "height": 250, "caption": "2／3", "new": true}
+            ],
+            "notes": [
+              {"text": "講師の一覧から開くと「紹介」タブから始まる", "new": true},
+              {"text": "タイトルバー（戻る・共有・メニュー）は今のまま"}
+            ]
+          },
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "夜の陰ヨガ", "back": "クラス"},
+              {"type": "sub", "text": "満席です"},
+              {"type": "segment", "items": ["紹介", "予約"], "selected": 1, "new": true}
+            ],
+            "notes": [
+              {"text": "決まった講師がいない場合 → 「紹介」「予約」の二つだけ", "new": true},
+              {"text": "何も入っていなければ、この列ごと出さない（今と同じ）", "new": true},
+              {"text": "「予約」＝今の予約画面そのまま"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

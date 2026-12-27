@@ -1,0 +1,610 @@
+#!/bin/bash
+# psbx-testdb - starts a clean Postgres (or MySQL, Redis, S3) for tests and writes the connection info to
+# /work/.sbx/testdb/<name>.env.
+#
+# Why: a full go test ./... often has several packages hit the same database at once, truncating and stepping on each
+# other, so the failures land in packages unrelated to your change. Running docker run by hand each time means
+# tracking ports and passwords and waiting for startup. See usage() (psbx-testdb --help).
+#
+# Containers carry labels psbx.testdb, psbx.engine, psbx.size, psbx.disk, psbx.owner, psbx.created (gotest adds
+# psbx.gotest); list uses them to print creation time and owner, and up uses engine/size/disk to decide whether an
+# existing container with the same name can be reused.
+set -euo pipefail
+
+DIR=/work/.sbx/testdb
+NAME_RE='^[a-z0-9][a-z0-9_-]*$'
+SELF=$(readlink -f "$0")
+# The S3-compatible service for --s3: rclone serve s3 (preloaded in the image, see provision.sh). MinIO is not
+# available: minio/minio on Docker Hub returns pull access denied and dl.min.io returns 410.
+S3_IMAGE=rclone/rclone:1.75.1
+S3_KEY=psbx
+S3_SECRET=psbxpsbx
+
+# Default limit: a quarter of memory, clamped to 2g-4g (tmpfs uses as much memory as it holds, so small boxes cannot get much).
+default_size() {
+  local kb g
+  kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  g=$((kb / 1024 / 1024 / 4))
+  ((g < 2)) && g=2
+  ((g > 4)) && g=4
+  echo "${g}g"
+}
+DEFAULT_SIZE=$(default_size)
+
+usage() {
+  cat <<EOF
+psbx-testdb - clean test databases in the box: Postgres 16 (--mysql for MySQL 8.0, --redis for Redis 7,
+--s3 for an S3-compatible service), listening only on a random port on 127.0.0.1.
+
+  psbx-testdb up [name...] [options]  start one or more (default name test; redis with --redis, s3 with --s3);
+                                      ones already running are reused, data kept
+  psbx-testdb gotest [options] [--] [go test flags and packages]
+                                      one database per go test package (via go test -exec), removed afterwards
+  psbx-testdb env [name]              print the .env file path; . that file to get the exported variables
+  psbx-testdb url [name]              print the connection string (with password)
+  psbx-testdb reset [name]            drop and re-create that database, brand new (roles and other global
+                                      objects untouched; FLUSHALL for Redis)
+  psbx-testdb down [name...]          remove: container, .env, --disk data
+  psbx-testdb list                    list all: engine, port, state, usage, created, owner
+
+Options (up and gotest):
+  --as VAR       also write the connection string to VAR; repeatable. DATABASE_URL and TEST_DATABASE_URL are
+                 always there, plus TEST_POSTGRES_URI for Postgres
+  --size N       data limit, e.g. 8g (default ${DEFAULT_SIZE}; data lives on tmpfs and uses as much memory as it
+                 holds; maxmemory for Redis)
+  --disk         keep data on disk at ${DIR}/<name>/data instead: no memory used, no --size limit (not for Redis)
+  --mysql        start MySQL 8.0
+  --redis        start Redis 7 (no persistence, data in memory only); .env has REDIS_URL, TEST_REDIS_URL,
+                 REDIS_HOST, REDIS_PORT
+  --s3           start an S3-compatible service (rclone serve s3): the bucket is named after the name
+                 (underscores become dashes) and already exists
+  --owner TEXT   shown in list's owner column (default: the current directory)
+gotest also takes:
+  --name PREFIX  name prefix for this run's databases (default gotest-<random>)
+  --keep         keep them after the run, for inspection
+
+Every line of .env is an export: DATABASE_URL, TEST_DATABASE_URL, PG* (psql works directly), Laravel's DB_*,
+plus MYSQL_* for MySQL; Redis has only REDIS_*. --s3 gives AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_S3, AWS_ACCESS_KEY_ID,
+AWS_SECRET_ACCESS_KEY, AWS_REGION, S3_BUCKET (read by the aws CLI, boto3 and AWS SDKs; the endpoint is an IP, so
+SDKs use path-style automatically), and --as variables get the endpoint URL. If every test SKIPs or passes in 0.x
+seconds, the variable it reads is most likely missing: add it with --as.
+When the data area fills up, Postgres PANICs or the container exits: url/env print the docker logs; down, then
+up --size 8g or --disk.
+Containers use alpine images; docker exec lands in BusyBox (use df -Pk).
+EOF
+}
+
+die() { echo "psbx-testdb: $*" >&2; exit 2; }
+
+container() { echo "psbx-testdb-$1"; }
+envfile() { echo "$DIR/$1.env"; }
+datadir() { echo "$DIR/$1/data"; }
+state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || true; }
+label() { docker inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null || true; }
+engine_of() { case "$(docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null)" in mysql*) echo mysql ;; redis*) echo redis ;; rclone*) echo s3 ;; *) echo postgres ;; esac; }
+inner_port() { case "$1" in mysql) echo 3306 ;; redis) echo 6379 ;; s3) echo 8080 ;; *) echo 5432 ;; esac; }
+inner_dir() { case "$1" in mysql) echo /var/lib/mysql ;; redis | s3) echo /data ;; *) echo /var/lib/postgresql/data ;; esac; }
+port_of() { docker port "$1" "$2/tcp" 2>/dev/null | head -1 | sed 's/.*://'; }
+engine_label() { case "$1" in mysql) echo "MySQL 8.0" ;; redis) echo "Redis 7" ;; s3) echo "S3 (rclone serve s3)" ;; *) echo "Postgres 16" ;; esac; }
+# Redis image: preloaded at provision (psbx-docker-images); if missing, the first up pulls it from Docker Hub.
+REDIS_IMAGE=redis:7-alpine
+# S3 bucket names do not allow underscores.
+bucket_of() { printf '%s' "$1" | tr '_' '-'; }
+
+# Values with shell special characters (e.g. the ? in a connection string) get single quotes, which both . and dotenv libraries understand.
+shq() {
+  if [[ "$1" =~ ^[A-Za-z0-9_./:@,+=-]*$ ]]; then printf '%s' "$1"; else printf "'%s'" "${1//\'/\'\\\'\'}"; fi
+}
+
+# write_env NAME ENGINE PORT AS (comma-separated): writes the .env and returns the variable names written (ENV_VARS).
+# The first-line comment records the engine and --as, so url/env can rebuild the file when the port changes.
+ENV_VARS=()
+write_env() {
+  local name=$1 engine=$2 port=$3 as=$4 url kv v f tmp
+  local -a kvs
+  if [ "$engine" = redis ]; then
+    url="redis://127.0.0.1:$port/0"
+    kvs=("REDIS_URL=$url" "TEST_REDIS_URL=$url")
+  elif [ "$engine" = s3 ]; then
+    url="http://127.0.0.1:$port"
+    kvs=("AWS_ENDPOINT_URL=$url" "AWS_ENDPOINT_URL_S3=$url")
+  elif [ "$engine" = mysql ]; then
+    url="mysql://psbx:psbx@127.0.0.1:$port/$name"
+    kvs=("DATABASE_URL=$url" "TEST_DATABASE_URL=$url")
+  else
+    url="postgres://psbx:psbx@127.0.0.1:$port/$name?sslmode=disable"
+    kvs=("DATABASE_URL=$url" "TEST_DATABASE_URL=$url" "TEST_POSTGRES_URI=$url")
+  fi
+  local -a extra
+  local kept=
+  IFS=, read -r -a extra <<<"$as"
+  for v in "${extra[@]}"; do
+    [ -n "$v" ] || continue
+    for kv in "${kvs[@]}"; do [ "${kv%%=*}" = "$v" ] && continue 2; done
+    kvs+=("$v=$url")
+    kept="${kept:+$kept,}$v"
+  done
+  if [ "$engine" = redis ]; then
+    kvs+=("REDIS_HOST=127.0.0.1" "REDIS_PORT=$port")
+  elif [ "$engine" = s3 ]; then
+    kvs+=("AWS_ACCESS_KEY_ID=$S3_KEY" "AWS_SECRET_ACCESS_KEY=$S3_SECRET" "AWS_REGION=us-east-1" "AWS_DEFAULT_REGION=us-east-1"
+      "S3_BUCKET=$(bucket_of "$name")")
+  elif [ "$engine" = mysql ]; then
+    kvs+=("DB_CONNECTION=mysql" "DB_HOST=127.0.0.1" "DB_PORT=$port" "DB_DATABASE=$name" "DB_USERNAME=psbx" "DB_PASSWORD=psbx"
+      "MYSQL_HOST=127.0.0.1" "MYSQL_TCP_PORT=$port" "MYSQL_PWD=psbx")
+  else
+    kvs+=("PGHOST=127.0.0.1" "PGPORT=$port" "PGUSER=psbx" "PGPASSWORD=psbx" "PGDATABASE=$name"
+      "DB_CONNECTION=pgsql" "DB_HOST=127.0.0.1" "DB_PORT=$port" "DB_DATABASE=$name" "DB_USERNAME=psbx" "DB_PASSWORD=psbx")
+  fi
+  mkdir -p "$DIR"
+  f=$(envfile "$name")
+  tmp="$f.tmp.$$"
+  {
+    echo "# psbx-testdb engine=$engine as=$kept"
+    for kv in "${kvs[@]}"; do printf 'export %s=%s\n' "${kv%%=*}" "$(shq "${kv#*=}")"; done
+  } >"$tmp"
+  mv "$tmp" "$f"
+  ENV_VARS=()
+  for kv in "${kvs[@]}"; do ENV_VARS+=("${kv%%=*}"); done
+}
+
+env_header() { sed -n '1s/^# psbx-testdb .*'"$1"'=\([^ ]*\).*/\1/p' "$2" 2>/dev/null || true; }
+env_port() {
+  { sed -En 's/^(export )?(DB_PORT|REDIS_PORT)=//p' "$1"; sed -n 's|^export AWS_ENDPOINT_URL=http://127\.0\.0\.1:\([0-9]*\).*|\1|p' "$1"; } 2>/dev/null | head -1
+}
+
+# The container stopped: print the tail of docker logs and the next step. A full data area is the most common cause; say so when the log shows it.
+dead_report() {
+  local name=$1 c logs size disk
+  c=$(container "$name")
+  logs=$(docker logs --tail 15 "$c" 2>&1 || true)
+  size=$(label "$c" psbx.size)
+  disk=$(label "$c" psbx.disk)
+  {
+    echo "The container of test database $name is not running ($(docker ps -a --filter "name=^${c}\$" --format '{{.Status}}')). Last 15 lines of docker logs:"
+    printf '%s\n' "$logs" | sed 's/^/  | /'
+    if printf '%s' "$logs" | grep -qiE 'no space left|could not extend file|could not write to file|disk full|errno: 28'; then
+      if [ "$disk" = 1 ]; then
+        echo "The data area is full (disk): free space in /work, or psbx-testdb down $name and start it again."
+      else
+        echo "The data area is full (tmpfs limit ${size:-1g}): psbx-testdb down $name, then psbx-testdb up $name --size 8g (or --disk to use disk)."
+      fi
+    else
+      echo "When space runs out the log shows No space left on device: then down and up --size 8g or --disk. Otherwise psbx-testdb up $name restarts it (tmpfs data is not kept)."
+    fi
+  } >&2
+}
+
+# probe NAME ENGINE: actually runs SELECT 1 the way the application connects (TCP, psbx user, that database).
+# pg_isready/mysqladmin ping is not enough: during init the image first starts a temporary server listening only on a
+# unix socket, which already answers them. S3: any HTTP status from the service (403 without a signature) means it is
+# up; then the bucket is created.
+probe() {
+  local c port
+  c=$(container "$1")
+  if [ "$2" = redis ]; then
+    [ "$(docker exec "$c" redis-cli ping 2>/dev/null)" = PONG ]
+  elif [ "$2" = s3 ]; then
+    port=$(port_of "$c" 8080)
+    [ -n "$port" ] && [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null || true)" != 000 ] &&
+      docker exec "$c" mkdir -p "/data/$(bucket_of "$1")" >/dev/null 2>&1
+  elif [ "$2" = mysql ]; then
+    docker exec "$c" mysql -h127.0.0.1 -upsbx -ppsbx "$1" -e 'SELECT 1' >/dev/null 2>&1
+  else
+    docker exec -e PGPASSWORD=psbx "$c" psql -h 127.0.0.1 -U psbx -d "$1" -tAc 'SELECT 1' >/dev/null 2>&1
+  fi
+}
+
+wait_ready() {
+  local name=$1 engine=$2 c i st
+  c=$(container "$name")
+  for i in $(seq 1 120); do
+    probe "$name" "$engine" && return 0
+    st=$(state "$c")
+    if [ "$st" != running ]; then dead_report "$name"; return 1; fi
+    [ "$i" -lt 120 ] && sleep 1
+  done
+  echo "$name still cannot be reached after 120 seconds: docker logs $c" >&2
+  docker logs --tail 15 "$c" 2>&1 | sed 's/^/  | /' >&2
+  return 1
+}
+
+# create NAME: starts a new container per the global ENGINE/SIZE/DISK/OWNER.
+# It binds a random port on 127.0.0.1, so one box can run several at once without picking port numbers.
+create() {
+  local name=$1 c d
+  c=$(container "$name")
+  d=$(inner_dir "$ENGINE")
+  local -a args=(-d --name "$c"
+    --label psbx.testdb=1 --label "psbx.engine=$ENGINE" --label "psbx.size=$SIZE" --label "psbx.disk=$DISK"
+    --label "psbx.owner=$OWNER" --label "psbx.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+  [ -n "${RUN:-}" ] && args+=(--label "psbx.gotest=$RUN")
+  rm -rf "${DIR:?}/$name"
+  if [ "$ENGINE" = redis ]; then
+    # No persistence (--save '' --appendonly no): tests want clean and fast; the limit follows --size, and a full instance returns OOM errors instead of eating the box's memory.
+    args+=(--tmpfs "$d:rw,size=64m" -p 127.0.0.1::6379 "$REDIS_IMAGE"
+      redis-server --save "" --appendonly no --maxmemory "$SIZE" --maxmemory-policy noeviction)
+    docker run "${args[@]}" >/dev/null
+    return
+  fi
+  if [ "$DISK" = 1 ]; then
+    mkdir -p "$(datadir "$name")"
+    args+=(-v "$(datadir "$name"):$d")
+  else
+    args+=(--tmpfs "$d:rw,size=$SIZE")
+  fi
+  if [ "$ENGINE" = s3 ]; then
+    # -L follows symlinks; --dir-cache-time 1s, or newly added files would not be listed until the directory cache expires.
+    args+=(-p 127.0.0.1::8080 "$S3_IMAGE" serve s3 /data --addr :8080 --auth-key "$S3_KEY,$S3_SECRET" -L --dir-cache-time 1s)
+  elif [ "$ENGINE" = mysql ]; then
+    args+=(-e MYSQL_ROOT_PASSWORD=psbx -e MYSQL_USER=psbx -e MYSQL_PASSWORD=psbx -e MYSQL_DATABASE="$name"
+      -p 127.0.0.1::3306 mysql:8.0)
+  else
+    args+=(-e POSTGRES_PASSWORD=psbx -e POSTGRES_USER=psbx -e POSTGRES_DB="$name" -e PGDATA="$d"
+      -p 127.0.0.1::5432 postgres:16-alpine)
+  fi
+  docker run "${args[@]}" >/dev/null
+}
+
+# start_one NAME: makes sure this name's container is running; returns STARTED (new/reused/restarted).
+STARTED=
+start_one() {
+  local name=$1 c st
+  c=$(container "$name")
+  st=$(state "$c")
+  if [ -n "$st" ]; then
+    if [ "$(engine_of "$c")" != "$ENGINE" ] ||
+      { [ "$SIZE_SET" = 1 ] && [ "$(label "$c" psbx.size)" != "$SIZE" ]; } ||
+      { [ "$DISK_SET" = 1 ] && [ "$(label "$c" psbx.disk)" != "$DISK" ]; }; then
+      [ "$QUIET" = 1 ] || echo "$name: engine or size settings differ from the running one; starting a new one (old data removed)"
+      docker rm -f "$c" >/dev/null 2>&1 || true
+      st=
+    fi
+  fi
+  case "$st" in
+    running) STARTED=reused ;;
+    "") create "$name"; STARTED=new ;;
+    *)
+      # A stopped container with this name (docker stop/restart by hand, or the box restarted): start it again; the port changes, so .env is rewritten below.
+      if docker start "$c" >/dev/null 2>&1; then
+        STARTED=restarted
+      else
+        docker rm -f "$c" >/dev/null 2>&1 || true
+        create "$name"
+        STARTED=new
+      fi
+      ;;
+  esac
+}
+
+# finish_one NAME: waits until ready, writes .env, prints a summary (without the connection string, which has the password).
+finish_one() {
+  local name=$1 c port size disk how where as=$AS prev
+  c=$(container "$name")
+  wait_ready "$name" "$ENGINE" || return 1
+  port=$(port_of "$c" "$(inner_port "$ENGINE")")
+  [ -n "$port" ] || { echo "$name's container has no published port: docker logs $c" >&2; return 1; }
+  # A reused database keeps variable names added by earlier --as, plus this run's --as.
+  if [ "$STARTED" != new ]; then
+    prev=$(env_header as "$(envfile "$name")")
+    [ -n "$prev" ] && as="$prev${as:+,$as}"
+  fi
+  write_env "$name" "$ENGINE" "$port" "$as"
+  [ "$QUIET" = 1 ] && return 0
+  size=$(label "$c" psbx.size)
+  disk=$(label "$c" psbx.disk)
+  if [ "$ENGINE" = redis ]; then
+    where="data in memory only, not persisted, limit ${size:-1g} (maxmemory; OOM errors when full; if too small, up --size 8g)"
+  elif [ "$disk" = 1 ]; then
+    where="data on disk at $(datadir "$name") ($(df -h --output=avail /work 2>/dev/null | tail -1 | tr -d ' ') left in /work)"
+  else
+    where="data on tmpfs, limit ${size:-1g} (uses memory; if too small, up --size 8g or --disk)"
+  fi
+  case "$STARTED" in
+    new) how="new" ;;
+    restarted) how="restarted (tmpfs data not kept)" ;;
+    *) how="reused the running one (data kept; psbx-testdb reset $name for a fresh one)" ;;
+  esac
+  if [ "$ENGINE" = redis ]; then
+    echo "$name: $(engine_label "$ENGINE"), 127.0.0.1:$port, $how; $where"
+  elif [ "$ENGINE" = s3 ]; then
+    echo "$name: $(engine_label "$ENGINE"), http://127.0.0.1:$port, bucket $(bucket_of "$name") (create other buckets with aws s3 mb), $how; $where"
+  else
+    echo "$name: $(engine_label "$ENGINE"), 127.0.0.1:$port, database $name, $how; $where"
+  fi
+  echo "  . $(envfile "$name")   # export ${ENV_VARS[*]}"
+}
+
+# Databases running in the box for a long time (most likely left behind after use): up prints a reminder.
+remind_old() {
+  local now old=() n created
+  now=$(date +%s)
+  while IFS='|' read -r n created; do
+    [ -n "$n" ] || continue
+    for x in "${NAMES[@]}"; do [ "$n" = "$(container "$x")" ] && continue 2; done
+    created=$(date -d "${created% UTC}" +%s 2>/dev/null || echo "$now")
+    ((now - created > 6 * 3600)) && old+=("${n#psbx-testdb-}")
+  done < <(docker ps -a --filter name=^psbx-testdb- --format '{{.Names}}|{{.CreatedAt}}' 2>/dev/null)
+  [ "${#old[@]}" -gt 0 ] || return 0
+  echo "The box has ${#old[@]} test databases running for over 6 hours (${old[*]}): see owners with psbx-testdb list, and psbx-testdb down <name> the ones no longer needed"
+}
+
+# alive NAME: used by url/env. Fails with a clear message when the container is missing or stopped; rewrites .env when the port differs from it.
+alive() {
+  local name=$1 c f st engine port
+  c=$(container "$name")
+  f=$(envfile "$name")
+  st=$(state "$c")
+  if [ -z "$st" ]; then
+    echo "No test database named $name (no container): psbx-testdb up $name" >&2
+    exit 1
+  fi
+  if [ "$st" != running ]; then
+    dead_report "$name"
+    exit 1
+  fi
+  engine=$(engine_of "$c")
+  port=$(port_of "$c" "$(inner_port "$engine")")
+  # S3 data is on tmpfs: after the container restarts even the bucket is gone, so re-create it (empty, as after up).
+  if [ "$engine" = s3 ]; then
+    docker exec "$c" mkdir -p "/data/$(bucket_of "$name")" >/dev/null 2>&1 || true
+  fi
+  if [ ! -f "$f" ] || [ "$(env_port "$f")" != "$port" ]; then
+    [ -f "$f" ] && echo "$name's port changed from $(env_port "$f") to $port (the container restarted); updated $f" >&2
+    write_env "$name" "$engine" "$port" "$(env_header as "$f")"
+  fi
+}
+
+down_one() {
+  local name=$1
+  docker rm -f "$(container "$name")" >/dev/null 2>&1 || true
+  rm -f "$(envfile "$name")"
+  rm -rf "${DIR:?}/$name"
+}
+
+reset_one() {
+  local name=$1 c engine admin
+  alive "$name"
+  c=$(container "$name")
+  engine=$(engine_of "$c")
+  if [ "$engine" = redis ]; then
+    docker exec "$c" redis-cli FLUSHALL >/dev/null
+    echo "$name: Redis FLUSHALL done, brand new ($(envfile "$name"))"
+    return
+  elif [ "$engine" = s3 ]; then
+    docker exec "$c" sh -c 'rm -rf /data/* /data/.[!.]*' && docker exec "$c" mkdir -p "/data/$(bucket_of "$name")"
+    echo "$name: all buckets and objects removed, bucket $(bucket_of "$name") is empty ($(envfile "$name"))"
+    return 0
+  elif [ "$engine" = mysql ]; then
+    docker exec "$c" mysql -h127.0.0.1 -uroot -ppsbx -e \
+      "DROP DATABASE IF EXISTS \`$name\`; CREATE DATABASE \`$name\`; GRANT ALL ON \`$name\`.* TO 'psbx'@'%';" 2>&1 |
+      grep -v 'Using a password' >&2 || true
+    probe "$name" mysql || { echo "reset of $name failed" >&2; exit 1; }
+  else
+    admin=postgres
+    [ "$name" = postgres ] && admin=template1
+    docker exec -e PGPASSWORD=psbx "$c" psql -h 127.0.0.1 -U psbx -d "$admin" -v ON_ERROR_STOP=1 -q \
+      -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)" -c "CREATE DATABASE \"$name\"" >&2
+  fi
+  echo "$name: database dropped and re-created, brand new ($(envfile "$name"))"
+}
+
+# When gotest ends (including interrupts, or when go test killed the -exec layer before it could clean up): remove every container labeled with this run; with --keep only report the count.
+gotest_cleanup() {
+  local n names
+  names=$(docker ps -a --filter "label=psbx.gotest=$RUN" --format '{{.Names}}' 2>/dev/null || true)
+  [ -n "$names" ] || return 0
+  if [ "$KEEP" = 1 ]; then
+    echo "psbx-testdb gotest: kept $(echo "$names" | wc -l) databases (psbx-testdb list shows $RUN-*; psbx-testdb down <name> when done)" >&2
+    return 0
+  fi
+  for n in $names; do down_one "${n#psbx-testdb-}"; done
+}
+
+list_all() {
+  local n id img st size disk owner created ago ports engine port used
+  # column aligns by display width; without column, print tab-separated as is.
+  local -a table=(cat)
+  command -v column >/dev/null && table=(column -t -s $'\t')
+  {
+  printf 'NAME\tENGINE\tPORT\tSTATE\tUSED/LIMIT\tCREATED\tOWNER [CONTAINER]\n'
+  docker ps -a --filter name=^psbx-testdb- \
+    --format '{{.Names}}|{{.ID}}|{{.Image}}|{{.Status}}|{{.Label "psbx.size"}}|{{.Label "psbx.disk"}}|{{.Label "psbx.owner"}}|{{.CreatedAt}}|{{.RunningFor}}|{{.Ports}}' |
+    sort |
+    while IFS='|' read -r n id img st size disk owner created ago ports; do
+      case "$img" in mysql*) engine=mysql ;; redis*) engine=redis ;; rclone*) engine=s3 ;; *) engine=postgres ;; esac
+      port=$(printf '%s' "$ports" | sed -n 's/.*127\.0\.0\.1:\([0-9]*\)->.*/\1/p')
+      used=-
+      if [ "$engine" = redis ]; then
+        [ "${st%% *}" = Up ] && used=$(docker exec "$n" redis-cli info memory 2>/dev/null | awk -F: '/^used_memory:/{printf "%dM", $2/1048576}' || true)
+      elif [ "$disk" = 1 ]; then
+        used=$(du -sk "$(datadir "${n#psbx-testdb-}")" 2>/dev/null | awk '{printf "%dM", $1/1024}' || true)
+      elif [ "${st%% *}" = Up ]; then
+        used=$(docker exec "$n" df -Pk "$(inner_dir "$engine")" 2>/dev/null | awk 'NR==2{printf "%dM", $3/1024}' || true)
+      fi
+      if [ "$disk" = 1 ]; then used="${used:--}/disk"; else used="${used:--}/${size:-1g}"; fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${n#psbx-testdb-}" "$engine" "${port:--}" "$st" "$used" "${created:0:16} (${ago})" "${owner:--} [$id]"
+    done
+  } | "${table[@]}"
+}
+
+# ---- arguments ----
+CMD=${1:-help}
+[ $# -gt 0 ] && shift
+ENGINE=postgres
+SIZE=$DEFAULT_SIZE
+SIZE_SET=0
+DISK=0
+DISK_SET=0
+AS=
+OWNER=${PSBX_TESTDB_OWNER:-$PWD}
+QUIET=0
+KEEP=0
+RUN=
+NAMES=()
+
+add_as() {
+  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--as takes an environment variable name (letters, digits, underscores): $1"
+  AS="${AS:+$AS,}$1"
+}
+set_size() {
+  local s
+  s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  [[ "$s" =~ ^[1-9][0-9]*[kmg]?$ ]] || die "--size should look like 4g or 512m: $1"
+  SIZE=$s
+  SIZE_SET=1
+}
+# opt OPTION [VALUE]: options shared by up and gotest; returns 1 when not recognized. OPT_SHIFT is how many arguments were consumed.
+OPT_SHIFT=1
+opt() {
+  OPT_SHIFT=1
+  case "$1" in
+    --mysql) ENGINE=mysql ;;
+    --redis) ENGINE=redis ;;
+    --s3) ENGINE=s3 ;;
+    --postgres) ENGINE=postgres ;;
+    --disk) DISK=1; DISK_SET=1 ;;
+    --as=*) add_as "${1#--as=}" ;;
+    --as) [ $# -ge 2 ] || die "--as needs a variable name"; add_as "$2"; OPT_SHIFT=2 ;;
+    --size=*) set_size "${1#--size=}" ;;
+    --size) [ $# -ge 2 ] || die "--size needs a size, e.g. 4g"; set_size "$2"; OPT_SHIFT=2 ;;
+    --owner=*) OWNER=${1#--owner=} ;;
+    --owner) [ $# -ge 2 ] || die "--owner needs text"; OWNER=$2; OPT_SHIFT=2 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "$CMD" in
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  gotest)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --) shift; break ;;
+        --keep) KEEP=1; shift ;;
+        --name=*) RUN=${1#--name=}; shift ;;
+        --name) [ $# -ge 2 ] || die "--name needs a prefix"; RUN=$2; shift 2 ;;
+        *) if opt "$@"; then shift "$OPT_SHIFT"; else break; fi ;;
+      esac
+    done
+    ;;
+  __exec) ;;
+  up | down | url | env | reset | list)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -h | --help | help) usage; exit 0 ;;
+        -*) if opt "$@"; then shift "$OPT_SHIFT"; else die "unknown option $1 (see psbx-testdb --help)"; fi ;;
+        *) [[ "$1" =~ $NAME_RE ]] || die "names may contain only lowercase letters, digits, underscores and dashes, and cannot start with a symbol: $1"
+           NAMES+=("$1"); shift ;;
+      esac
+    done
+    # Redis defaults to redis and S3 to s3: sharing the default Postgres name (test) would, with a different engine, restart that one and wipe its data.
+    if [ "${#NAMES[@]}" = 0 ]; then
+      case "$ENGINE" in redis) NAMES=(redis) ;; s3) NAMES=(s3) ;; *) NAMES=(test) ;; esac
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if [ "$ENGINE" = redis ] && [ "$DISK" = 1 ]; then
+  die "--disk is only for Postgres and MySQL; Redis does not persist, its data stays in memory (limit with --size)"
+fi
+if [ "$ENGINE" = redis ] && [ "$CMD" = gotest ]; then
+  die "gotest gives each package a Postgres or MySQL; for Redis, start one with psbx-testdb up --redis, then . its .env and run go test"
+fi
+if [ "$DISK" = 1 ] && [ "$SIZE_SET" = 1 ]; then
+  echo "Note: --disk data is on disk and not limited by --size" >&2
+fi
+
+case "$CMD" in
+  up)
+    mkdir -p "$DIR"
+    # Start every one first, then wait for all: initialization runs in parallel, so up a b c does not take three times as long.
+    declare -A how_of=()
+    for n in "${NAMES[@]}"; do
+      start_one "$n"
+      how_of[$n]=$STARTED
+    done
+    rc=0
+    for n in "${NAMES[@]}"; do
+      STARTED=${how_of[$n]}
+      finish_one "$n" || rc=1
+    done
+    if [ "$rc" = 0 ]; then
+      echo "If your tests read a different variable name, add --as <VAR> (otherwise database tests SKIP wholesale); connection string: psbx-testdb url <name>"
+      remind_old
+    fi
+    exit "$rc"
+    ;;
+  url)
+    [ "${#NAMES[@]}" = 1 ] || die "url takes one name at a time"
+    alive "${NAMES[0]}"
+    # shellcheck disable=SC1090
+    (. "$(envfile "${NAMES[0]}")" && printf '%s\n' "${DATABASE_URL:-${REDIS_URL:-${AWS_ENDPOINT_URL:-}}}")
+    ;;
+  env)
+    [ "${#NAMES[@]}" = 1 ] || die "env takes one name at a time"
+    alive "${NAMES[0]}"
+    envfile "${NAMES[0]}"
+    ;;
+  reset)
+    for n in "${NAMES[@]}"; do reset_one "$n"; done
+    ;;
+  down)
+    for n in "${NAMES[@]}"; do
+      down_one "$n"
+      echo "removed $n"
+    done
+    ;;
+  list)
+    list_all
+    ;;
+  gotest)
+    command -v go >/dev/null || die "go not found"
+    for a in "$@"; do
+      case "$a" in -exec | -exec=* | --exec | --exec=*) die "gotest uses go test -exec itself to attach databases; -exec cannot be passed" ;; esac
+    done
+    [ -n "$RUN" ] || RUN="gotest-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+    [[ "$RUN" =~ $NAME_RE ]] || die "--name may contain only lowercase letters, digits, underscores and dashes: $RUN"
+    export PSBX_TESTDB_RUN=$RUN PSBX_TESTDB_ENGINE=$ENGINE PSBX_TESTDB_SIZE=$SIZE PSBX_TESTDB_SIZE_SET=$SIZE_SET \
+      PSBX_TESTDB_DISK=$DISK PSBX_TESTDB_AS=$AS PSBX_TESTDB_OWNER=$OWNER PSBX_TESTDB_KEEP=$KEEP
+    # Clean up the databases on sandbox_procs stop or timeout too (the whole process group gets TERM): turn it into a normal exit so the EXIT trap runs.
+    trap gotest_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    echo "psbx-testdb gotest: one $(engine_label "$ENGINE") per package with tests (named $RUN-<package>), removed afterwards" >&2
+    set +e
+    go test -exec "$SELF __exec" "$@"
+    rc=$?
+    set -e
+    exit "$rc"
+    ;;
+  __exec)
+    # Called by go test -exec: $1 is the compiled test binary and cwd is that package's directory. Start a database, inject the variables, run, clean up.
+    [ -n "${PSBX_TESTDB_RUN:-}" ] || die "__exec is only for psbx-testdb gotest"
+    RUN=$PSBX_TESTDB_RUN ENGINE=$PSBX_TESTDB_ENGINE SIZE=$PSBX_TESTDB_SIZE SIZE_SET=$PSBX_TESTDB_SIZE_SET
+    DISK=$PSBX_TESTDB_DISK DISK_SET=1 AS=$PSBX_TESTDB_AS OWNER=$PSBX_TESTDB_OWNER QUIET=1
+    base=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_\n-' '-' | cut -c1-20)
+    name="$RUN-$base-$(printf '%s' "$PWD" | sha1sum | cut -c1-6)"
+    [ "${PSBX_TESTDB_KEEP:-0}" = 1 ] || trap 'down_one "$name"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    start_one "$name"
+    finish_one "$name" || { echo "psbx-testdb gotest: the test database for $PWD failed to start" >&2; exit 1; }
+    set -a
+    # shellcheck disable=SC1090
+    . "$(envfile "$name")"
+    set +a
+    set +e
+    "$@"
+    rc=$?
+    set -e
+    exit "$rc"
+    ;;
+esac

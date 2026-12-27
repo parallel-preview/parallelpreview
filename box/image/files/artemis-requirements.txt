@@ -1,0 +1,12 @@
+# Box ADB tool layer only. Do not add langgraph / langchain / google-genai /
+# openai / anthropic / opencv-python. Do not `pip install` upstream pyproject.toml.
+mcp==1.30.0
+adbutils==2.12.0
+uiautomator2==3.7.0
+pydantic==2.13.5
+pydantic-settings==2.15.0
+pillow==12.3.0
+python-dotenv==1.2.3
+colorama==0.4.6
+httpx==0.28.1
+requests==2.34.2

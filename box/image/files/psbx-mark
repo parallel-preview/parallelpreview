@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# psbx-mark - marks the current moment of a self-test recording as one step: what you did and what happened.
+# Start the recording first with sandbox_shot record start. When the recording stops, each step gets the frame
+# from that moment; the person sees a timeline with one row per step in the app, and tapping a step seeks the video.
+#
+#   psbx-mark 'Tap "Buy" → confirmation dialog opens, payment method is gift voucher'
+#
+# Test scripts call it the same way (Node: execFileSync('psbx-mark', [description])), or POST the description
+# (plain text) to http://127.0.0.1:9095/shot/record/step.
+# Returns {"step": step number, "atMs": milliseconds into the video, "at": "0:12"}; fails if no recording is running.
+set -u
+
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  echo "usage: psbx-mark '<what you did → what happened>'" >&2
+  echo "  Marks this moment of the recording started with sandbox_shot record start as one step of your test." >&2
+  exit 2
+fi
+
+# The description goes through stdin so a string starting with @ is not read by curl as a filename.
+printf '%s' "$*" | curl -sS --fail-with-body --max-time 15 --data-binary @- http://127.0.0.1:9095/shot/record/step

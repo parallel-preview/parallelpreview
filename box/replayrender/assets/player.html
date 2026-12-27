@@ -1,0 +1,227 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Page that plays an rrweb replay as a video, or jumps to moments to shoot frames (replayrender/render.go).
+     render.go starts a small server on 127.0.0.1 just for this replay: /events.json is the replay, /options.json is the
+     playback options ({} when none are given, played as is; blur, overlay text and idle skipping come from boxd's public
+     API), /go allows playback to start, /done reports that playback finished.
+     When shooting frames, options.frames are milliseconds on the replay timeline: no playback; it jumps to each moment and
+     pauses, waits for images and fonts to load, then POST /frame?i=<frame index>&x=&y=&w=&h= asks render.go to capture
+     the replay's area of the virtual screen (device pixels), and moves to the next frame only after a 200.
+     If the window was resized during recording (e.g. a panel opened beside the product): the virtual screen is sized to
+     the largest window, the replay is centered at the window size of the moment, and the area outside is dark gray.
+     rrweb-replay.min.js/.css are dist/replay.umd.min.cjs and dist/style.min.css from @rrweb/replay 2.1.7 (MIT), with sourceMappingURL removed. -->
+<link rel="stylesheet" href="rrweb-replay.min.css">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #181818; }
+  .replayer-wrapper, #overlays { position: absolute; left: 0; top: 0; }
+  /* The iframe's default 2px border pushes the page down and right and cuts off the right and bottom: remove it, so the area on screen is exactly the window as recorded */
+  .replayer-wrapper > iframe { border: 0; }
+  .replayer-mouse { width: 28px; height: 28px; margin-left: -14px; margin-top: -14px; }
+  /* Text over the video (overlays): centered at the bottom of the recorded view (sized to the window of the moment, updated on replay resize below). The replay is inside an iframe, so styles here do not reach it. */
+  #overlays { z-index: 2147483647; box-sizing: border-box; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 0.5em; pointer-events: none; }
+  #overlays div { max-width: 100%; box-sizing: border-box; padding: 0.45em 0.8em; border-radius: 0.5em; background: rgba(0, 0, 0, 0.75); color: #ffffff;
+    font-family: system-ui, "Noto Sans CJK TC", "Noto Sans TC", sans-serif; font-weight: 600; line-height: 1.4; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<script src="rrweb-replay.min.js"></script>
+</head>
+<body>
+<script>
+(async () => {
+  const report = (path, body) => fetch(path, { method: 'POST', body: body || '' }).catch(() => {});
+  const events = await (await fetch('events.json')).json();
+  const options = await (await fetch('options.json')).json();
+  // Blur: each selector is test-inserted on this page first, and an invalid one fails the whole job (throwing only when inserting into the replay would break the rebuilt view and leave things unblurred).
+  const blurRules = (options.blurSelectors || []).map((selector) => {
+    const rule = selector + ' { filter: blur(8px) !important; }';
+    try {
+      new CSSStyleSheet().insertRule(rule);
+    } catch (error) {
+      throw Object.assign(new Error('blurSelectors: ' + JSON.stringify(selector) + ' is not a valid CSS selector'), { plain: true });
+    }
+    return rule;
+  });
+  // Scroll anchors (psbx-scroll-anchor recorded during capture: the element at the middle of the scroller and its distance from the scroller's top):
+  // this computer's fonts differ from the recording's, line heights differ slightly, and over a long page the same scrollTop lands on other content. Each anchor maps the scroll position back to the same element;
+  // scrolling between two anchors is shifted by the offset measured at the previous anchor, so the view does not jump back and forth. An anchor is valid only for the window size and page it was recorded on: a resize or page change voids it;
+  // at the very top (scrollTop 0) no correction is needed, since nothing above can accumulate error.
+  const shifts = new Map(), raws = new Map();
+  const scrollerOf = (id) => {
+    const node = replayer.getMirror().getNode(id);
+    return node && node.nodeType === 9 ? node.scrollingElement : node;
+  };
+  // Where the scroller should be scrolled for the anchor element to sit `offset` from the top (independent of the current scroll); null if the element is not found
+  const anchorTarget = (scroller, { anchor, offset }) => {
+    const el = replayer.getMirror().getNode(anchor);
+    if (!scroller || !el || !el.isConnected || !el.getBoundingClientRect) return null;
+    const top = scroller === scroller.ownerDocument.scrollingElement ? 0 : scroller.getBoundingClientRect().top;
+    return scroller.scrollTop + el.getBoundingClientRect().top - top - offset;
+  };
+  const alignAnchor = (payload) => {
+    const scroller = scrollerOf(payload.id), target = anchorTarget(scroller, payload);
+    if (target === null || raws.get(payload.id) === 0) return;
+    shifts.set(payload.id, target - (raws.has(payload.id) ? raws.get(payload.id) : scroller.scrollTop));
+    scroller.scrollTop = target;
+  };
+  const scrollAnchors = {
+    handler(event, isSync) {
+      const data = event.data || {};
+      if (event.type === 2) {
+        shifts.clear();
+        raws.clear();
+      } else if (event.type === 4 || (event.type === 3 && data.source === 4)) {
+        shifts.clear();
+      } else if (event.type === 3 && data.source === 3) {
+        raws.set(data.id, data.y);
+        // When jumping (isSync) these changes are not yet applied to the view, so do not correct here
+        const scroller = !isSync && data.y > 0 && shifts.has(data.id) && scrollerOf(data.id);
+        if (scroller) scroller.scrollTop = data.y + shifts.get(data.id);
+      } else if (event.type === 5 && data.tag === 'psbx-scroll-anchor' && !isSync) {
+        alignAnchor(data.payload);
+      }
+    },
+  };
+  const replayer = new rrwebReplay.Replayer(events, {
+    root: document.body,
+    skipInactive: !!options.skipInactive,
+    showWarning: false,
+    showDebug: false,
+    triggerFocus: true,
+    insertStyleRules: blurRules,
+    // No mouse trail: rrweb's trail is a red line that looks just like a laser-pointer stroke, and the person never saw it at the time
+    mouseTail: false,
+    UNSAFE_replayCanvas: false,
+    plugins: [scrollAnchors],
+  });
+  // If the window was resized during recording: the virtual screen is sized to the largest window (same rule as readReplayMeta), and the replay is centered in that area at the window size of the moment.
+  // Size by the largest window, not this browser window: a Chromium window is at least 500 wide, phone recordings are narrower, and centering by the browser window would shift them right and cut them off.
+  const largest = { width: 0, height: 0 };
+  for (const event of events) {
+    const data = event.data || {};
+    if ((event.type === 4 || (event.type === 3 && data.source === 4)) && data.width > 0 && data.height > 0) {
+      largest.width = Math.max(largest.width, data.width);
+      largest.height = Math.max(largest.height, data.height);
+    }
+  }
+  const centered = [replayer.wrapper];
+  const center = ({ width, height }) => centered.forEach((el) => Object.assign(el.style, { left: (largest.width - width) / 2 + 'px', top: (largest.height - height) / 2 + 'px' }));
+  replayer.on('resize', center);
+  const framesMode = Array.isArray(options.frames) && options.frames.length > 0;
+  // When shooting frames, jumping to the end also fires finish: shooting is not done then, so the report comes after shooting below.
+  if (!framesMode) replayer.on('finish', () => { void report('/done'); });
+  // Overlay text follows the Replayer's current time (0 ms is the first event): when idle time is skipped it still follows the replay timeline.
+  const overlays = (options.overlays || []).map((item) => {
+    const el = document.createElement('div');
+    el.textContent = item.text;
+    el.hidden = true;
+    return { from: item.fromMs, to: item.toMs, el };
+  });
+  if (overlays.length) {
+    // Laid out by the recorded window (Meta event and later resizes), not this window: a Chromium window is at least 500 wide and phone recordings are narrower.
+    const layer = document.createElement('div');
+    layer.id = 'overlays';
+    const fit = ({ width, height }) => Object.assign(layer.style, { width: width + 'px', height: height + 'px',
+      padding: '0 ' + Math.round(width * 0.04) + 'px ' + Math.round(height * 0.05) + 'px', fontSize: Math.max(13, Math.min(26, width * 0.036)) + 'px' });
+    const meta = events.find((event) => event.type === 4 && event.data && event.data.width > 0);
+    const size = meta ? meta.data : { width: innerWidth, height: innerHeight };
+    centered.push(layer);
+    fit(size);
+    center(size);
+    replayer.on('resize', fit);
+    overlays.forEach((item) => layer.appendChild(item.el));
+    document.body.appendChild(layer);
+    const show = () => {
+      const now = replayer.getCurrentTime();
+      for (const item of overlays) item.el.hidden = !(now >= item.from && now < item.to);
+      requestAnimationFrame(show);
+    };
+    show();
+  }
+  // Draw the first frame (full snapshot) and wait for images and fonts; render.go allows playback only once recording is running.
+  replayer.pause(0);
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  await report('/ready');
+  for (;;) {
+    const go = await fetch('/go').then((response) => response.ok).catch(() => false);
+    if (go) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  if (!framesMode) {
+    replayer.play(0);
+    return;
+  }
+  // Shooting frames: jump to the moment and pause, wait for the replay's images and fonts to load (at most 3 seconds), then let the view paint twice before shooting.
+  const frame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  // When jumping to a moment, rrweb freezes CSS animations at their first frame (html.rrweb-paused): a panel sliding in stays off screen and a fade-in stays transparent.
+  // Before shooting, finite animations and transitions are moved to their last frame, which is what was actually visible at that moment; infinite ones (loading spinners) stay as they are.
+  const settleAnimations = (doc) => {
+    if (!doc || !doc.getAnimations) return;
+    for (const animation of doc.getAnimations()) {
+      try { if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish(); } catch (error) { /* leave ones without timing as they are */ }
+    }
+    for (const inner of doc.querySelectorAll('iframe')) {
+      try { settleAnimations(inner.contentDocument); } catch (error) { /* cross-origin iframes are out of reach */ }
+    }
+  };
+  // When jumping to ms (the view is at the recording machine's scrollTop), each scroller is mapped back by the last anchor before that moment; scrolling after the anchor is shifted by the offset measured there
+  // (same method as during playback). Recomputed after a full snapshot from a page change.
+  const scrollEvents = events.filter((event) => event.type === 2 || event.type === 4 || (event.type === 5 && event.data && event.data.tag === 'psbx-scroll-anchor')
+    || (event.type === 3 && event.data && (event.data.source === 3 || event.data.source === 4))).sort((a, b) => a.timestamp - b.timestamp);
+  const alignAt = (ms) => {
+    const until = replayer.getMetaData().startTime + ms, latest = new Map(), raw = new Map(), rawAtAnchor = new Map();
+    for (const event of scrollEvents) {
+      if (event.timestamp > until) break;
+      if (event.type === 2) {
+        latest.clear(); raw.clear(); rawAtAnchor.clear();
+      } else if (event.type === 4 || event.data.source === 4) {
+        latest.clear(); rawAtAnchor.clear();
+      } else if (event.type === 5) {
+        latest.set(event.data.payload.id, event.data.payload);
+        rawAtAnchor.set(event.data.payload.id, raw.get(event.data.payload.id));
+      } else {
+        raw.set(event.data.id, event.data.y);
+      }
+    }
+    latest.forEach((payload, id) => {
+      const scroller = scrollerOf(id), target = anchorTarget(scroller, payload);
+      if (target === null) return;
+      const base = rawAtAnchor.get(id), now = raw.get(id);
+      if (now === 0) return;
+      if (now === base) scroller.scrollTop = target;
+      else if (base !== undefined) scroller.scrollTop = now + target - base;
+    });
+  };
+  const settled = async (ms) => {
+    const doc = replayer.iframe && replayer.iframe.contentDocument;
+    settleAnimations(doc);
+    const end = Date.now() + 3000;
+    while (doc && Date.now() < end) {
+      const images = [...doc.images].filter((img) => img.getAttribute('src'));
+      const fontsReady = !doc.fonts || doc.fonts.status === 'loaded';
+      if (fontsReady && images.every((img) => img.complete)) break;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    alignAt(ms);
+    await frame();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    settleAnimations(doc);
+    await frame();
+  };
+  // The replay's area on the virtual screen (device pixels): the captured frame is the window at that moment, and laser-pointer 0-1 positions only line up when computed from it.
+  const area = () => {
+    const box = replayer.iframe.getBoundingClientRect();
+    const px = (value) => Math.round(value * (devicePixelRatio || 1));
+    return '&x=' + px(box.left) + '&y=' + px(box.top) + '&w=' + px(box.width) + '&h=' + px(box.height);
+  };
+  for (let i = 0; i < options.frames.length; i++) {
+    replayer.pause(Math.max(0, options.frames[i]));
+    await settled(Math.max(0, options.frames[i]));
+    const response = await fetch('/frame?i=' + i + area(), { method: 'POST' });
+    if (!response.ok) throw Object.assign(new Error('frame ' + i + ': ' + (await response.text())), { plain: true });
+  }
+  await report('/done');
+})().catch((error) => { fetch('/fail', { method: 'POST', body: String(error && (error.plain ? error.message : error.stack) || error) }).catch(() => {}); });
+</script>
+</body>
+</html>

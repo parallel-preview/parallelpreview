@@ -1,0 +1,38 @@
+# Publishes adapter/ (npm parallelpreview-mcp) when a tag adapter-v<version> is pushed.
+# npm trusts this workflow for parallelpreview-mcp (trusted publishing): it publishes with a short-lived OIDC
+# credential and provenance, no stored token.
+name: Publish the adapter to npm
+
+on:
+  push:
+    tags: ["adapter-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: adapter
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Tag names the package version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "adapter-v$(node -p 'require("./package.json").version')"
+      - run: npm ci || npm install
+      - run: npm test
+      - name: Publish, unless npm already has this version (a run repeated on its tag)
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/parallelpreview-mcp/$version")" = 200 ]; then
+            echo "npm already has $version"
+          else
+            npm publish
+          fi

@@ -1,0 +1,74 @@
+{
+  "lang": "vi",
+  "topic": "Chuyển giữa lớp học và giáo viên",
+  "version": 2,
+  "note": "Thêm nút chuyển Lớp học / Giáo viên phía trên danh sách; trong một lớp, các thẻ theo thứ tự đặt chỗ",
+  "spec": {
+    "boards": [
+      {
+        "title": "Bên ngoài: chuyển Lớp học / Giáo viên phía trên danh sách",
+        "phones": [
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "Yoga Bình Minh", "gear": "Cài đặt"},
+              {"type": "segment", "items": ["Lớp học", "Giáo viên 5"], "selected": 0, "new": true},
+              {"type": "tabs", "items": ["Đã đặt 2", "Chờ chỗ 1", "Tất cả 3"], "selected": 0}
+            ],
+            "notes": [
+              {"text": "Nút chuyển mới ở trên cùng: Lớp học / Giáo viên, mặc định là Lớp học", "new": true},
+              {"text": "Con số = số giáo viên có lớp trong tuần này", "new": true},
+              {"text": "Ba thẻ bên dưới và các thẻ lớp giữ nguyên"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "Yoga Bình Minh", "gear": "Cài đặt"},
+              {"type": "segment", "items": ["Lớp học", "Giáo viên 5"], "selected": 1, "new": true},
+              {"type": "chips", "items": ["Tất cả 5", "Hatha 2", "Yin 1", "Bay 2"], "selected": 0, "new": true},
+              {"type": "row", "text": "Cô Lan", "tag": "Hatha", "sub": "Thứ tư 19:00 · còn 3 chỗ · Phòng tập Quận 1", "new": true, "chevron": true},
+              {"type": "row", "text": "Thầy Minh", "tag": "Bay", "sub": "Thứ năm 20:00 · còn 5 chỗ · Phòng tập Quận 1", "new": true, "chevron": true},
+              {"type": "row", "text": "Cô Hương", "tag": "Yin", "sub": "Thứ sáu 21:00 · còn 2 chỗ · Phòng tập bờ sông", "new": true, "chevron": true},
+              {"type": "row", "text": "Thầy Đức", "tag": "Hatha", "sub": "Thứ bảy 9:00 · còn 1 chỗ · Phòng tập bờ sông", "new": true, "chevron": true},
+              {"type": "row", "text": "Cô Thảo", "tag": "Bay", "sub": "Chủ nhật 10:00 · hết chỗ · có thể chờ", "new": true, "chevron": true}
+            ],
+            "notes": [
+              {"text": "Liệt kê mọi giáo viên có lớp trong tuần này, chỗ trống gần nhất lên trước", "new": true},
+              {"text": "Chạm vào một dòng → vào thẳng lịch dạy của giáo viên đó", "new": true},
+              {"text": "Giáo viên đang nghỉ phép vẫn hiện; người đã nghỉ dạy thì không"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "Hatha buổi sáng", "back": "Lớp học"},
+              {"type": "sub", "text": "Vẫn còn chỗ trống"},
+              {"type": "segment", "items": ["Giới thiệu", "Giáo viên", "Giờ học", "Đặt chỗ"], "selected": 0, "new": true},
+              {"type": "line", "text": "Hatha buổi sáng, 60 phút", "bold": true},
+              {"type": "chips", "items": ["Thứ hai", "Thứ tư", "Thứ sáu"], "selected": 2, "new": true},
+              {"type": "scribble", "lines": 2},
+              {"type": "picture", "height": 250, "caption": "1/3 · chạm để phóng to", "new": true},
+              {"type": "picture", "height": 250, "caption": "2/3", "new": true}
+            ],
+            "notes": [
+              {"text": "Mở từ danh sách giáo viên thì vào thẳng thẻ Giới thiệu", "new": true},
+              {"text": "Thanh tiêu đề (quay lại, chia sẻ, menu) giữ nguyên"}
+            ]
+          },
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "Yin buổi tối", "back": "Lớp học"},
+              {"type": "sub", "text": "Đã hết chỗ"},
+              {"type": "segment", "items": ["Giới thiệu", "Đặt chỗ"], "selected": 1, "new": true}
+            ],
+            "notes": [
+              {"text": "Không có giáo viên cố định → chỉ hiện thẻ Giới thiệu và Đặt chỗ", "new": true},
+              {"text": "Chưa điền gì thì ẩn hàng này, giống hiện nay", "new": true},
+              {"text": "Thẻ Đặt chỗ = trang đặt chỗ hiện nay, giữ nguyên"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

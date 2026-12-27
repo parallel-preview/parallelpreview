@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hello ParallelPreview</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#151713;color:#f7f7f3;font:18px system-ui,sans-serif}
+main{max-width:1050px;margin:40px auto;padding:24px 35px}small{color:#a7c691;letter-spacing:.12em;text-transform:uppercase}
+h1{font-size:40px;line-height:1.1;margin:22px 0 16px}p{color:#c8cec1;max-width:700px;line-height:1.6}
+section{background:#242720;border:1px solid #424a38;border-radius:18px;padding:28px;margin-top:26px}
+input,button{font:inherit;border-radius:8px;padding:13px;border:1px solid #59634c}input{width:65%;background:#151713;color:#fff}
+button{background:#bddba5;color:#151713;cursor:pointer}li{padding:12px 0}
+</style>
+<main><small>ParallelPreview plugin review / sample data</small>
+<h1 id="title">Hello ParallelPreview</h1>
+<p>A small to-do app the AI built in its own environment and handed over as a version to use.</p>
+<section><h2>Your tasks</h2>
+<form id="tasks"><input id="task" placeholder="Add a sample task" aria-label="Sample task" required> <button>Add task</button></form>
+<ul id="list"><li>Use this version like a real user</li></ul></section>
+<script>document.querySelector('#tasks').addEventListener('submit',event=>{event.preventDefault();const input=document.querySelector('#task');const li=document.createElement('li');li.textContent=input.value;document.querySelector('#list').append(li);input.value='';});</script>
+</main></html>

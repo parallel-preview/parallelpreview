@@ -1,0 +1,74 @@
+{
+  "lang": "en",
+  "topic": "Classes and teachers switch",
+  "version": 2,
+  "note": "Added a Classes / Teachers switch above the list; inside a class, tabs follow the order of booking",
+  "spec": {
+    "boards": [
+      {
+        "title": "Outer: switch Classes / Teachers above the list",
+        "phones": [
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "Sunrise Yoga", "gear": "Settings"},
+              {"type": "segment", "items": ["Classes", "Teachers 5"], "selected": 0, "new": true},
+              {"type": "tabs", "items": ["Booked 2", "Waitlist 1", "All 3"], "selected": 0}
+            ],
+            "notes": [
+              {"text": "New switch at the top: Classes / Teachers, Classes by default", "new": true},
+              {"text": "The number = teachers with classes this week", "new": true},
+              {"text": "The three tabs below and the cards stay as they are"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "Sunrise Yoga", "gear": "Settings"},
+              {"type": "segment", "items": ["Classes", "Teachers 5"], "selected": 1, "new": true},
+              {"type": "chips", "items": ["All 5", "Hatha 2", "Yin 1", "Aerial 2"], "selected": 0, "new": true},
+              {"type": "row", "text": "Anna Lee", "tag": "Hatha", "sub": "Wed 7 pm · 3 spots left · Downtown studio", "new": true, "chevron": true},
+              {"type": "row", "text": "Ben Chen", "tag": "Aerial", "sub": "Thu 8 pm · 5 spots left · Downtown studio", "new": true, "chevron": true},
+              {"type": "row", "text": "Mia Wang", "tag": "Yin", "sub": "Fri 9 pm · 2 spots left · Riverside studio", "new": true, "chevron": true},
+              {"type": "row", "text": "Leo Chang", "tag": "Hatha", "sub": "Sat 9 am · 1 spot left · Riverside studio", "new": true, "chevron": true},
+              {"type": "row", "text": "Ivy Li", "tag": "Aerial", "sub": "Sun 10 am · full · waitlist open", "new": true, "chevron": true}
+            ],
+            "notes": [
+              {"text": "Lists every teacher with classes this week, soonest open spot first", "new": true},
+              {"text": "Tap a row → jump straight to that teacher's schedule", "new": true},
+              {"text": "Teachers on leave are listed; former teachers are not"}
+            ]
+          },
+          {
+            "items": [
+              {"type": "title", "text": "Morning Hatha", "back": "Classes"},
+              {"type": "sub", "text": "Spots open"},
+              {"type": "segment", "items": ["About", "Teacher", "Times", "Book"], "selected": 0, "new": true},
+              {"type": "line", "text": "Morning Hatha, 60 min", "bold": true},
+              {"type": "chips", "items": ["Mon", "Wed", "Fri"], "selected": 2, "new": true},
+              {"type": "scribble", "lines": 2},
+              {"type": "picture", "height": 250, "caption": "1/3 · tap to zoom", "new": true},
+              {"type": "picture", "height": 250, "caption": "2/3", "new": true}
+            ],
+            "notes": [
+              {"text": "Opened from the teacher list, it lands on the About tab", "new": true},
+              {"text": "Title bar (back, share, menu) as it is"}
+            ]
+          },
+          {
+            "unchanged": true,
+            "items": [
+              {"type": "title", "text": "Evening Yin", "back": "Classes"},
+              {"type": "sub", "text": "Class full"},
+              {"type": "segment", "items": ["About", "Book"], "selected": 1, "new": true}
+            ],
+            "notes": [
+              {"text": "No fixed teacher → only About and Book tabs show", "new": true},
+              {"text": "With nothing filled in, the row is hidden, same as today", "new": true},
+              {"text": "The Book tab = today's booking page, as it is"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

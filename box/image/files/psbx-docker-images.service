@@ -1,0 +1,12 @@
+[Unit]
+Description=ParallelPreview: load pre-baked Docker images
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/psbx-docker-images.sh
+
+[Install]
+WantedBy=multi-user.target

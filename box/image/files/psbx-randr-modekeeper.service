@@ -1,0 +1,14 @@
+[Unit]
+Description=Keep custom Xvfb RandR modes available to boxd
+Requires=xvfb.service
+After=xvfb.service
+PartOf=xvfb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/psbx-randr-modekeeper.py
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
