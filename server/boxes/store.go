@@ -1284,8 +1284,9 @@ func (s *Store) EdgeTarget(ctx context.Context, boxID string) (EdgeTarget, error
 		t.AllowedIPs = ips
 	}
 	// For a finished box, also ask whether it is archived (cold snapshot kept, cold.go): if so edge sees archived, and opening the URL brings it back from the snapshot.
+	// A box being archived (stopping, its snapshot already saved) counts too: it is archived a moment later, not gone.
 	// Asked separately with errors ignored: when edge deploys before control there is no cold_uri column yet (migration 109), so it stays finished
-	if err == nil && t.Status == StatusTerminated {
+	if err == nil && (t.Status == StatusTerminated || t.Status == StatusStopping) {
 		var archived bool
 		if s.db.QueryRowContext(ctx, `SELECT cold_uri <> '' FROM boxes WHERE id = $1`, boxID).Scan(&archived) == nil && archived {
 			t.Status = StatusArchived

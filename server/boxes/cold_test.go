@@ -227,6 +227,28 @@ func TestArchivedBoxRestoresForPersonAndRestoreAgainstPostgres(t *testing.T) {
 	}
 }
 
+// What a box's URL shows while it is archived and brought back: archived from the moment it is being archived (its snapshot is
+// saved, so it isn't gone), claimed while it is restored. A box stopped without a snapshot is stopping, then terminated.
+func TestEdgeSeesABoxBeingArchivedAsArchivedAgainstPostgres(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	f, _ := coldHosts(t, h, "h1")
+	tenant, _ := seedTenant(t, h.pool, "tenant-cold-edge", PlanPro, 3309)
+	b := archiveBox(t, h, f, tenant, "seen from its URL")
+	for _, c := range []struct{ status, coldURI, want string }{
+		{StatusStopping, b.ColdURI, StatusArchived},
+		{StatusTerminated, b.ColdURI, StatusArchived},
+		{StatusClaimed, b.ColdURI, StatusClaimed},
+		{StatusStopping, "", StatusStopping},
+		{StatusTerminated, "", StatusTerminated},
+	} {
+		h.sql(`UPDATE boxes SET status = $2, cold_uri = $3 WHERE id = $1`, b.ID, c.status, c.coldURI)
+		if got, err := h.store.EdgeTarget(ctx, b.ID); err != nil || got.Status != c.want {
+			t.Fatalf("%s, snapshot %q: edge sees %s (%v), want %s", c.status, c.coldURI, got.Status, err, c.want)
+		}
+	}
+}
+
 // An archived box with no room (a person waits in the App, which calls every 15 seconds, and PersonWaker calls
 // too): each try falls back to archived and the activity log records no start; one is recorded only on an
 // actual restore.

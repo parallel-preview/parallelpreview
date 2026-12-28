@@ -24,8 +24,8 @@ import (
 // It takes the box id and the URL's scene key from Host, looks up the box's private IP in the boxes table and forwards the
 // request (WebSocket included) as-is to the box's scene port. A box that isn't ready gets 503; a missing box or a wrong key
 // gets 404 (identical in both cases).
-// A frozen box is woken when a person opens a page in a browser (wake.go); other requests still get 503. A stopped box
-// opened as a page gets the "ended" page (410).
+// A box that isn't up yet is woken when a person opens a page in a browser, who sees a waiting page until it is ready
+// (wake.go); other requests still get 503. A stopped box opened as a page gets the "ended" page (410).
 // Other web services in the box live at <id>-<key>-<port>: edge still only looks at id and key and passes Host through
 // unchanged; the box picks the service by port.
 // Lookup results are cached per box id for a few seconds and the key is compared after the lookup.
@@ -246,19 +246,20 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Frozen box: a person opening a page wakes it and gets the "waking up" page; an archived box likewise is brought back
-	// from its cold snapshot with a "restoring" page. Background requests still get 503 JSON and don't wake it (see wake.go)
-	if (target.Status == boxes.StatusFrozen || target.Status == boxes.StatusArchived) && e.waker != nil && humanNavigation(r) {
-		e.serveFrozen(w, r, target.BoxID)
-		return
-	}
-	// Stopped (or interrupted, or stopping) box: a person opening a page gets the "ended" page instead of JSON; usually a
-	// review link opened too late. Background requests still get JSON
-	if (boxes.Final(target.Status) || target.Status == boxes.StatusStopping) && humanNavigation(r) {
-		serveEnded(w)
-		return
-	}
 	if !boxes.Operable(target.Status) || target.PrivateIP == "" {
+		// Background requests get JSON and don't wake the box (see wake.go). A person opening a page gets one of two pages:
+		//   - "ended" for a box that won't come back; usually a review link opened too late
+		//   - for every other state (frozen, archived, starting, on its way back) a page that wakes the box if it needs it and
+		//     reloads itself until the box is ready. That page meets every state in between, so none of them may answer JSON
+		switch {
+		case !humanNavigation(r):
+		case boxes.Final(target.Status) || target.Status == boxes.StatusStopping:
+			serveEnded(w)
+			return
+		case e.waker != nil:
+			e.serveWaiting(w, r, target.BoxID)
+			return
+		}
 		sceneError(w, http.StatusServiceUnavailable, map[string]string{"error": "box is " + target.Status, "status": target.Status})
 		return
 	}

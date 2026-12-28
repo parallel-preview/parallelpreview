@@ -17,7 +17,7 @@ import (
 )
 
 // wake.go — wakes a frozen box when a person opens it in a browser (an archived box too: control brings it back from its
-// cold snapshot and the page says "restoring"). Only page loads by a person count (address bar, link, reload): GET/HEAD with
+// cold snapshot and the page says "restoring"), and keeps the waiting page up until the box is ready. Only page loads by a person count (address bar, link, reload): GET/HEAD with
 // Sec-Fetch-Mode: navigate; older browsers without Sec-Fetch-Mode are judged by whether Accept includes text/html. Background
 // fetch/XHR, images, scripts and WebSockets from an open tab don't wake it and still get 503 JSON: otherwise a forgotten tab
 // polling every few seconds would wake the box right after it froze, and it would be billed forever.
@@ -201,10 +201,11 @@ func (e *Edge) wake(ctx context.Context, id string) wakeState {
 	return state
 }
 
-// serveFrozen answers a person opening a frozen box's page: wake it and, depending on the result, return the waking, hosts
-// full, new host starting or moving page (503, reloading itself after a few seconds); out of credits returns 402 without
-// reloading.
-func (e *Edge) serveFrozen(w http.ResponseWriter, r *http.Request, id string) {
+// serveWaiting answers a person opening the page of a box that isn't up yet: ask control for it and, depending on the result,
+// return the waking, hosts full, new host starting, moving or restoring page (503, reloading itself after a few seconds); out
+// of credits returns 402 without reloading. A box already on its way back (claimed) is asked for too: control answers with
+// what it is waiting for and doesn't start it twice.
+func (e *Edge) serveWaiting(w http.ResponseWriter, r *http.Request, id string) {
 	p := frozenPages[e.wake(r.Context(), id)]
 	h := w.Header()
 	sceneHeaders(h)

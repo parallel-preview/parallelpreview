@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -393,6 +395,68 @@ func TestOnlyFrozenBoxesAreWoken(t *testing.T) {
 			t.Fatalf("%s box must not be woken", status)
 		}
 	}
+}
+
+// A person opens an archived box and leaves the page to reload by itself: it stays a waiting page in every state the box goes
+// through on its way back (claimed until it is ready), then shows the box. A box that is just starting gets one too.
+// Background requests keep getting JSON.
+func TestWaitingPageStaysUntilTheBoxIsReady(t *testing.T) {
+	const id = "backsoonbox1"
+	box := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(rw, "the product") }))
+	defer box.Close()
+	boxURL, _ := url.Parse(box.URL)
+	port, _ := strconv.Atoi(boxURL.Port())
+	res := &mutableResolver{target: boxes.EdgeTarget{BoxID: id, Status: boxes.StatusArchived, SceneKey: sceneKey}}
+	w := &fakeWaker{err: ErrRestoring}
+	e := New(res, "box.test", 80, false)
+	clk := &clock{t: time.Unix(1_700_000_000, 0)}
+	e.now = clk.now
+	e.logf = (&testLog{}).logf
+	e.EnableWake(w)
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	host := id + "-" + sceneKey + ".box.test"
+	become := func(target boxes.EdgeTarget) {
+		res.mu.Lock()
+		target.BoxID, target.SceneKey = id, sceneKey
+		res.target = target
+		res.mu.Unlock()
+		clk.add(5 * time.Second) // the page's own reload
+	}
+	waiting := func(what, heading string, header map[string]string) {
+		t.Helper()
+		r := send(t, srv.URL, http.MethodGet, host, "/", header)
+		if r.code != http.StatusServiceUnavailable || !strings.HasPrefix(r.header.Get("Content-Type"), "text/html") || r.header.Get("Retry-After") == "" ||
+			!strings.Contains(r.body, `<meta http-equiv="refresh"`) || !strings.Contains(r.body, heading) {
+			t.Fatalf("%s: want a page that reloads itself saying %q, got %d %v %s", what, heading, r.code, r.header, r.body)
+		}
+		assertSceneHeaders(t, what, r.header)
+		assertNoEcho(t, what, r.body)
+	}
+
+	waiting("archived", "Restoring this box…", navigation)
+	for range 4 { // 20 seconds: past wakeEvery, so control is asked again
+		become(boxes.EdgeTarget{Status: boxes.StatusClaimed})
+		waiting("on its way back", "Restoring this box…", navigation)
+		waiting("on its way back, older browser", "Restoring this box…", oldBrowser)
+	}
+	if n := w.count(id); n != 2 {
+		t.Fatalf("control is asked once per window: %d", n)
+	}
+	r := send(t, srv.URL, http.MethodGet, host, "/api/poll", map[string]string{"Sec-Fetch-Mode": "cors", "Accept": "application/json"})
+	if r.code != http.StatusServiceUnavailable || r.json()["error"] != "box is claimed" || w.count(id) != 2 {
+		t.Fatalf("background fetch meanwhile: %d %s (wakes %d)", r.code, r.body, w.count(id))
+	}
+	become(boxes.EdgeTarget{Status: boxes.StatusReady, PrivateIP: boxURL.Hostname(), ScenePort: port})
+	if r := send(t, srv.URL, http.MethodGet, host, "/", navigation); r.code != http.StatusOK || r.body != "the product" {
+		t.Fatalf("the next reload shows the box: %d %s", r.code, r.body)
+	}
+
+	// Never woken before: control answers that it is still starting, which is no reason of its own
+	w.set(errors.New("control answered 409: box is still starting"), nil)
+	clk.add(time.Hour)
+	become(boxes.EdgeTarget{Status: boxes.StatusClaimed})
+	waiting("starting", "Waking this box…", navigation)
 }
 
 // ControlWaker calls control's POST /v1/internal/boxes/:id/wake with X-Internal-Token; 200 is success, 402 is ErrNoCredits;

@@ -3,9 +3,9 @@
 //
 // Scope: take the box id and scene key from Host, look the box up in the boxes table and forward the request (WebSocket
 // included) to the box's private address. A box that isn't ready (stopped included) gets 503; a missing box gets 404, and a
-// wrong key gets the exact same 404. When a person opens a page of a frozen box in a browser, edge asks control to wake it and
-// returns a 503 "waking up" page that reloads itself every 3 seconds; an account out of credits gets a 402 page. Background
-// fetches, assets and WebSockets don't wake the box and still get a 503 JSON.
+// wrong key gets the exact same 404. When a person opens a page of a box that isn't up yet (frozen, archived, starting) in a
+// browser, edge asks control to wake it and returns a 503 page that says so and reloads itself every few seconds; an account
+// out of credits gets a 402 page. Background fetches, assets and WebSockets don't wake the box and still get a 503 JSON.
 // When the account has a box URL IP allowlist (control's /v1/box-access), a correct key also needs the source IP (the
 // rightmost X-Forwarded-For entry, the one the ALB adds) to be on the list; otherwise 403 (HTML for browser page loads, JSON
 // with status ip_not_allowed for everything else), with no forwarding and no wake-up.
