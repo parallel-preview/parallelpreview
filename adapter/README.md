@@ -70,8 +70,8 @@ clients that do not reload tool lists need to reconnect once. Call `parallelprev
 retry a cancelled sign-in. Sign-in waits five minutes before a retry is needed.
 
 The token file lives in `~/.parallelsandbox`, separately for each MCP endpoint, with mode 0600. Multiple conversations
-share this sign-in and serialize refreshes with a file lock. A lost refresh response requires a new sign-in so a used
-refresh token is never replayed. Existing `PARALLELSANDBOX_API_KEY` configurations continue to work.
+share this sign-in and serialize refreshes with a file lock. It ends only when the server refuses it; while ParallelPreview
+cannot be reached it stays saved, and the next call renews it. Existing `PARALLELSANDBOX_API_KEY` configurations continue to work.
 
 ChatGPT and claude.ai connect to `https://mcp.parallelpreview.com/mcp` directly (the ParallelPreview plugin and
 connector) and bring the person's feedback back with the card they show in the conversation. Claude Code, Codex, Cursor

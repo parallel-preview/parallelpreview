@@ -21,7 +21,8 @@ async function fixture() {
   let access = "access-1";
   let refresh = "refresh-1";
   let rejectAccess = false;
-  let refreshFails = false;
+  let refreshRefused = false;
+  let unanswered = 0;
   let rotates = 0;
   let registrations = 0;
   const seen = [];
@@ -59,13 +60,13 @@ async function fixture() {
         assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), challenge);
       } else {
         assert.equal(form.get("grant_type"), "refresh_token");
-        if (form.get("refresh_token") !== refresh) return json(400, { error: "invalid_grant", error_description: "refresh replayed" });
+        if (unanswered > 0) { unanswered--; return req.socket.destroy(); }
+        if (refreshRefused || form.get("refresh_token") !== refresh) return json(400, { error: "invalid_grant", error_description: "refresh replayed" });
         rotates++;
         access = `access-${rotates + 1}`;
         refresh = `refresh-${rotates + 1}`;
         rejectAccess = false;
         await delay(150); // Other processes observe a refresh in progress.
-        if (refreshFails) return json(500, { error: "server_error" });
       }
       return json(200, { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 3600 });
     }
@@ -87,11 +88,11 @@ async function fixture() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
-  const session = new OAuthSession({ mcpUrl: `${base}/mcp`, directory, open: (url) => { fetch(url).catch(() => {}); } });
+  const session = new OAuthSession({ mcpUrl: `${base}/mcp`, directory, open: (url) => { fetch(url).catch(() => {}); }, renewWaitsMs: [10, 10] });
   return {
     base, directory, session, seen,
     get rotates() { return rotates; }, get registrations() { return registrations; },
-    reject() { rejectAccess = true; }, failRefresh() { refreshFails = true; },
+    reject() { rejectAccess = true; }, refuseRefresh() { refreshRefused = true; }, dropRefresh(times) { unanswered = times; },
     expire() { const state = session.read(); state.expiresAt = 0; session.write(state); },
     async close() { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); rmSync(directory, { recursive: true, force: true }); },
   };
@@ -153,21 +154,52 @@ test("concurrent processes share one sign-in and rotate a refresh token only onc
   } finally { await f.close(); }
 });
 
-test("an uncertain or interrupted refresh is never replayed", async () => {
+test("a renewal that gets no answer is tried again and nobody signs in", async () => {
   const f = await fixture();
   try {
     await f.session.ensureLogin();
     f.expire();
-    f.failRefresh();
-    await assert.rejects(f.session.accessToken(), LoginRequired);
-    await assert.rejects(f.session.accessToken(), LoginRequired);
-    assert.equal(f.rotates, 1);
+    f.dropRefresh(2);
+    assert.equal(await f.session.accessToken(), "access-2");
+    assert.equal(f.registrations, 1);
+  } finally { await f.close(); }
+});
+
+test("while ParallelPreview cannot be reached the sign-in stays saved, and the next call renews it", async () => {
+  const f = await fixture();
+  try {
+    await f.session.ensureLogin();
+    f.expire();
+    f.dropRefresh(3);
+    await assert.rejects(f.session.accessToken(), (err) => !(err instanceof LoginRequired) && /still saved/.test(err.message));
+    assert.ok(f.session.hasTokens());
+    await f.session.ensureLogin(); // Nothing to sign in to.
+    assert.equal(f.seen.filter((r) => r.url.startsWith("/authorize")).length, 1);
+    assert.equal(await f.session.accessToken(), "access-2");
+  } finally { await f.close(); }
+});
+
+test("a renewal cut off with its process goes on in the next one", async () => {
+  const f = await fixture();
+  try {
+    await f.session.ensureLogin();
     const state = f.session.read();
-    state.tokens = { access_token: "old", refresh_token: "already-used" };
+    state.expiresAt = 0;
     state.refreshing = true;
     f.session.write(state);
+    assert.equal(await f.session.accessToken(), "access-2");
+    assert.equal(f.session.read().refreshing, undefined);
+  } finally { await f.close(); }
+});
+
+test("a sign-in the server refuses is over", async () => {
+  const f = await fixture();
+  try {
+    await f.session.ensureLogin();
+    f.expire();
+    f.refuseRefresh();
     await assert.rejects(f.session.accessToken(), LoginRequired);
-    assert.equal(f.rotates, 1);
+    assert.equal(f.session.hasTokens(), false);
   } finally { await f.close(); }
 });
 
@@ -288,10 +320,10 @@ test("a rejected saved refresh opens sign-in while stdio stays available", async
   const f = await fixture();
   let client;
   try {
-    await f.session.ensureLogin(); f.expire(); f.failRefresh();
+    await f.session.ensureLogin(); f.expire(); f.refuseRefresh();
     client = await adapter(f);
     const url = await until(() => f.session.status());
-    assert.equal(f.rotates, 1);
+    assert.equal(f.rotates, 0);
     assert.deepEqual((await client.listTools()).tools.map((t) => t.name), [...catalogueNames, "parallelpreview_connect", "parallelpreview_read_feedback"]);
     await fetch(url);
     await until(async () => (await client.listTools()).tools.some((t) => t.name === "sandbox_list"));
