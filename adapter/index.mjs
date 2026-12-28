@@ -1892,19 +1892,21 @@ const CONNECT_WAIT_MS = Number(process.env.PSBX_ADAPTER_CONNECT_WAIT_MS) || 8_00
 const RECONNECT_MAX_MS = 60_000;
 let stdioReady = false;
 let connectingLoop = null;
+let retryConnecting = () => {};
 let lastConnectError = "";
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.());
 const hasCredentials = () => !!API_KEY || !!oauth?.hasTokens();
 function startConnecting() {
   if (connected) return Promise.resolve();
   connectingLoop ??= (async () => {
+    const backOff = (ms) => Promise.race([pause(ms), new Promise((resolve) => { retryConnecting = resolve; })]);
     for (let wait = 2_000; !connected; wait = Math.min(wait * 2, RECONNECT_MAX_MS)) {
       if (oauth) {
         const needsPerson = !oauth.hasTokens();
         // Without a saved sign-in this waits for the person (the link is in oauth.status() meanwhile); when that
         // fails or times out, the next tool call starts it again.
         try { await oauth.ensureLogin(); }
-        catch (err) { lastConnectError = err.message; log(err.message); if (needsPerson) return; await pause(wait); continue; }
+        catch (err) { lastConnectError = err.message; log(err.message); if (needsPerson) return; await backOff(wait); continue; }
       }
       try {
         await remote.close().catch(() => {});
@@ -1915,7 +1917,7 @@ function startConnecting() {
         if (err instanceof LoginRequired) { await pause(1_000); continue; }
         lastConnectError = networkFailure(err);
         log(`Connection failed: ${lastConnectError}; retrying in ${Math.round(wait / 1000)}s`);
-        await pause(wait);
+        await backOff(wait);
       }
     }
     if (stdioReady) checkToolsChanged();
@@ -1923,8 +1925,10 @@ function startConnecting() {
   return connectingLoop;
 }
 // Resolves once connected, once a sign-in waits for the person (its link is out: waiting longer brings nothing), or after ms.
+// Someone is waiting now, so an attempt that is backing off (up to RECONNECT_MAX_MS) goes on at once: the network may be back.
 async function connectionSettled(ms) {
   const attempt = startConnecting();
+  retryConnecting();
   let done = false;
   attempt.finally(() => { done = true; });
   // A held timer: before stdio starts nothing else keeps the process running while the first attempt is under way.
@@ -2110,9 +2114,12 @@ function unavailableResult(name, down, tries) {
 // Only the start (or "...: terminated") counts: the server's errors may also contain "box ... is terminated", which isn't a dropped connection.
 const LOST_CONNECTION = /fetch failed|(?:^|: )terminated\b|other side closed|socket hang up|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|network/i;
 
-// Error codes for failing before the connection was established (DNS lookup failed, couldn't connect): the request was never sent, so any tool can safely be retried.
+// A certificate that isn't ParallelPreview's: something on the way answers in its place, as a public Wi-Fi does until its own login page is accepted.
+const CERTIFICATE_CODES = new Set(["DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_UNTRUSTED", "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "ERR_TLS_CERT_ALTNAME_INVALID"]);
+// Error codes for failing before the request was sent (DNS lookup failed, couldn't connect, another certificate, no sign-in to send it with): any tool can safely be retried.
 // During a DNS outage of a few minutes every tool answered just one line, fetch failed, and the agent couldn't tell whether the box or this machine's network was at fault.
-const NOT_SENT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+const NOT_SENT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "SIGN_IN_NOT_RENEWED", "SIGN_IN_BUSY", ...CERTIFICATE_CODES]);
 const NOT_SENT_RETRIES = 2;
 const NOT_SENT_DELAY_MS = Number(process.env.PSBX_ADAPTER_NOT_SENT_DELAY_MS) || 5_000;
 
@@ -2268,7 +2275,8 @@ function networkFailure(err) {
   const why = [code, detail].filter(Boolean).join(": ");
   let host = MCP_URL;
   try { host = new URL(MCP_URL).host; } catch {}
-  return `connection from this computer to ParallelPreview (${host}) failed: ${msg}${why ? ` (${why})` : ""}`;
+  const portal = CERTIFICATE_CODES.has(code) ? " Something on this network answers in ParallelPreview's place, as a public Wi-Fi does until its login page is accepted: ask the person to open any web page and get through it." : "";
+  return `connection from this computer to ParallelPreview (${host}) failed: ${msg}${why ? ` (${why})` : ""}${portal}`;
 }
 
 server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {

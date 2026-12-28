@@ -1067,6 +1067,10 @@ test("network errors before the request is sent are recognised from the cause ch
   assert.equal(networkCode(dns), "ENOTFOUND");
   const reset = new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });
   assert.equal(networkCode(reset), "");
+  const portal = new TypeError("fetch failed", { cause: Object.assign(new Error("self-signed certificate"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }) });
+  assert.equal(networkCode(portal), "DEPTH_ZERO_SELF_SIGNED_CERT");
+  assert.match(networkFailure(portal), /public Wi-Fi/);
+  assert.doesNotMatch(networkFailure(dns), /Wi-Fi/);
   assert.equal(networkCode(new Error("boom")), "");
 });
 
