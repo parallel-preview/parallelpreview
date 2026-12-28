@@ -67,11 +67,12 @@ The plugin and the extension start `npx -y parallelpreview-mcp@<version>`, pinne
 The first connection starts immediately, then opens the browser for OAuth. Until sign-in finishes, the
 `parallelpreview_connect` tool returns the sign-in link. Afterwards the adapter announces its sandbox and log tools;
 clients that do not reload tool lists need to reconnect once. Call `parallelpreview_connect` again to check status or
-retry a cancelled sign-in. Sign-in waits five minutes before a retry is needed.
+retry a cancelled sign-in. Sign-in waits five minutes before a retry is needed. The page opens by itself once, however many
+conversations are waiting for it; a retry returns its link.
 
 The token file lives in `~/.parallelsandbox`, separately for each MCP endpoint, with mode 0600. Multiple conversations
-share this sign-in and serialize refreshes with a file lock. A lost refresh response requires a new sign-in so a used
-refresh token is never replayed. Existing `PARALLELSANDBOX_API_KEY` configurations continue to work.
+share this sign-in and serialize refreshes with a file lock. It ends only when the server refuses it; while ParallelPreview
+cannot be reached it stays saved, and the next call renews it. Existing `PARALLELSANDBOX_API_KEY` configurations continue to work.
 
 ChatGPT and claude.ai connect to `https://mcp.parallelpreview.com/mcp` directly (the ParallelPreview plugin and
 connector) and bring the person's feedback back with the card they show in the conversation. Claude Code, Codex, Cursor

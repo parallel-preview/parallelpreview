@@ -732,3 +732,112 @@ func sessionOnlyGate(store *keys.Store) gin.HandlerFunc {
 }
 
 func gateTenant(c *gin.Context) (string, bool) { return "", false }
+
+// A refresh whose response never reached the client: as long as nobody used the pair it gave out, the same refresh token
+// gets another pair in its place. A replaced token that shows up, or a token whose pair was used, revokes the whole grant.
+func TestRefreshAgainAfterALostResponse(t *testing.T) {
+	pool := openTestDB(t)
+	f := &flow{t: t, r: testRouter(newPGService(pool, "https://mcp.example.test"))}
+	f.register()
+	store := &keys.Store{DB: pool}
+	pair := func(status int, tok map[string]any) (string, string) {
+		t.Helper()
+		if status != http.StatusOK {
+			t.Fatalf("token: %d %v", status, tok)
+		}
+		return tok["access_token"].(string), tok["refresh_token"].(string)
+	}
+	works := func(access string) {
+		t.Helper()
+		if tenant, err := authTenant(t, store, access); err != nil || tenant != "t2" {
+			t.Fatalf("access token should work: %v %s", err, tenant)
+		}
+	}
+	refused := func(what, refresh string) {
+		t.Helper()
+		if status, out := f.refresh(refresh); status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+			t.Fatalf("%s: %d %v", what, status, out)
+		}
+	}
+
+	// Lost twice in a row, a week apart: the third answer arrives, and the sign-in goes on from it.
+	a1, r1 := pair(f.exchange(f.approve(f.authorize(), "t2")))
+	works(a1)
+	a2, _ := pair(f.refresh(r1))
+	if _, err := pool.Exec(`UPDATE oauth_refresh_tokens SET used_at = used_at - interval '8 days' WHERE used_at IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	a3, _ := pair(f.refresh(r1))
+	if status, out := f.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {r1}, "client_id": {"oc_other"}}); status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+		t.Fatalf("refresh from another client: %d %v", status, out)
+	}
+	a4, r4 := pair(f.refresh(r1))
+	for _, lost := range []string{a2, a3} {
+		if _, err := authTenant(t, store, lost); !errors.Is(err, keys.ErrInvalidKey) {
+			t.Fatalf("a replaced access token should not work: %v", err)
+		}
+	}
+	works(a4)
+	a5, r5 := pair(f.refresh(r4))
+	works(a5)
+
+	// r4's pair was used: r4 is spent, and showing it again revokes the grant.
+	refused("reuse after the pair was used", r4)
+	if _, err := authTenant(t, store, a5); !errors.Is(err, keys.ErrRevoked) {
+		t.Fatalf("the grant should be revoked: %v", err)
+	}
+	refused("the latest token of a revoked grant", r5)
+
+	// The replaced pair was not lost after all but in someone else's hands: its refresh token revokes the grant.
+	_, r1 = pair(f.exchange(f.approve(f.authorize(), "t2")))
+	_, copied := pair(f.refresh(r1))
+	a3, r3 := pair(f.refresh(r1))
+	refused("a replaced refresh token", copied)
+	if _, err := authTenant(t, store, a3); !errors.Is(err, keys.ErrRevoked) {
+		t.Fatalf("the grant should be revoked: %v", err)
+	}
+	refused("the token that replaced it", r3)
+
+	// The pair's refresh token was used, its access token never: the token before it is spent too.
+	_, r1 = pair(f.exchange(f.approve(f.authorize(), "t2")))
+	_, r2 := pair(f.refresh(r1))
+	pair(f.refresh(r2))
+	refused("a token two exchanges back", r1)
+
+	// A client that gave up waiting asks again while its first request still runs: both are answered, and one pair is left.
+	_, r1 = pair(f.exchange(f.approve(f.authorize(), "t2")))
+	type answer struct {
+		status int
+		access string
+	}
+	answers := make(chan answer, 4)
+	for range cap(answers) {
+		go func() {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {r1}, "client_id": {f.clientID}}.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			f.r.ServeHTTP(w, req)
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			access, _ := out["access_token"].(string)
+			answers <- answer{w.Code, access}
+		}()
+	}
+	var given []string
+	for range cap(answers) {
+		got := <-answers
+		if got.status != http.StatusOK {
+			t.Fatalf("a repeated request should be answered: %d", got.status)
+		}
+		given = append(given, got.access)
+	}
+	left := 0
+	for _, access := range given {
+		if _, err := authTenant(t, store, access); err == nil {
+			left++
+		}
+	}
+	if left != 1 {
+		t.Fatalf("one access token should be left: %d", left)
+	}
+}

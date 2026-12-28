@@ -11,6 +11,18 @@ export class LoginRequired extends Error {
   constructor() { super("Sign in to ParallelPreview to connect. Call parallelpreview_connect for the sign-in link."); }
 }
 
+// The sign-in could not be renewed for lack of an answer about it, so the request it was for was not sent. The saved sign-in is
+// untouched and the next request renews it. The cause carries the network error code (index.mjs networkFailure).
+export class NotRenewed extends Error {
+  constructor(cause) {
+    super("Could not reach ParallelPreview to renew the sign-in. It is still saved on this computer, so nobody has to sign in: try again once the network is back.", { cause });
+    this.code = "SIGN_IN_NOT_RENEWED";
+  }
+}
+
+// The server's own answers that a sign-in is over. Anything else (no network, a timeout, a server error) says nothing about it.
+const SIGN_IN_OVER = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);
+
 function alive(pid) {
   try { process.kill(pid, 0); return true; }
   catch (err) { return err.code !== "ESRCH"; }
@@ -98,7 +110,7 @@ async function locked(path, work, timeoutMs = 30_000) {
           try { rmdirSync(path); } catch (e) { if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(e.code)) throw e; }
         }
       } catch (e) { if (e.code !== "ENOENT") throw e; }
-      if (Date.now() >= deadline) throw new Error("Another ParallelPreview adapter is signing in or refreshing. Try again shortly.");
+      if (Date.now() >= deadline) throw Object.assign(new Error("Another ParallelPreview adapter is signing in or refreshing. Try again shortly."), { code: "SIGN_IN_BUSY" });
       await delay(100);
     }
   }
@@ -110,9 +122,10 @@ async function locked(path, work, timeoutMs = 30_000) {
 }
 
 export class OAuthSession {
-  constructor({ mcpUrl, directory = process.env.PARALLELSANDBOX_AUTH_DIR || join(homedir(), ".parallelsandbox"), log = () => {}, open = openBrowser, clientName = () => "" }) {
+  constructor({ mcpUrl, directory = process.env.PARALLELSANDBOX_AUTH_DIR || join(homedir(), ".parallelsandbox"), log = () => {}, open = openBrowser, clientName = () => "", timeoutMs = 30_000 }) {
     this.mcpUrl = new URL(mcpUrl).href;
     this.clientName = clientName;
+    this.timeoutMs = timeoutMs;
     this.directory = directory;
     this.log = log;
     this.open = open;
@@ -156,7 +169,7 @@ export class OAuthSession {
   }
 
   async oauthFetch(url, init = {}) {
-    return fetch(url, { ...init, signal: AbortSignal.timeout(30_000) });
+    return fetch(url, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
   }
 
   tokenOptions(state) {
@@ -166,33 +179,42 @@ export class OAuthSession {
   saveTokens(state, tokens) {
     state.tokens = tokens;
     state.expiresAt = Date.now() + (tokens.expires_in ?? 3600) * 1000;
-    delete state.refreshing;
+    delete state.refreshing; // An adapter up to 0.9.16 running beside this one takes the mark for a lost sign-in.
     delete state.login;
     this.write(state);
     return tokens.access_token;
   }
 
+  // Renews with the saved refresh token. The sign-in ends only when the server says it is over: when no answer comes, the
+  // saved token stays as it is, and whoever asked tries again. When the answer was lost after the server gave out new
+  // tokens, or this process dies before saving them, the server still takes the same token, since those were never used.
+  async renew(state) {
+    try {
+      return await refreshAuthorization(state.server.authorizationServerUrl, { ...this.tokenOptions(state), refreshToken: state.tokens.refresh_token });
+    } catch (err) {
+      if (SIGN_IN_OVER.has(err?.errorCode)) throw new LoginRequired();
+      throw new NotRenewed(err?.cause ?? err);
+    }
+  }
+
   async accessToken({ rejected, minValidityMs = 60_000 } = {}) {
     const cached = this.read();
     if (!cached.tokens) throw new LoginRequired();
-    const usable = (state) => state.tokens && !state.refreshing && state.tokens.access_token !== rejected && state.expiresAt > Date.now() + minValidityMs;
+    const usable = (state) => state.tokens && state.tokens.access_token !== rejected && state.expiresAt > Date.now() + minValidityMs;
     if (usable(cached)) return cached.tokens.access_token;
     return locked(this.lock, async () => {
       const state = this.read(); // Another process may already have rotated the token.
       if (usable(state)) return state.tokens.access_token;
-      if (!state.tokens?.refresh_token || state.refreshing) throw new LoginRequired();
-      // If the process dies or the response is lost after the server consumes the
-      // refresh, a later process must sign in again instead of replaying that token.
-      state.refreshing = true;
-      this.write(state);
+      if (!state.tokens?.refresh_token) throw new LoginRequired();
       try {
-        const tokens = await refreshAuthorization(state.server.authorizationServerUrl, { ...this.tokenOptions(state), refreshToken: state.tokens.refresh_token });
-        return this.saveTokens(state, tokens);
-      } catch {
-        delete state.tokens;
-        delete state.refreshing;
-        this.write(state);
-        throw new LoginRequired();
+        return this.saveTokens(state, await this.renew(state));
+      } catch (err) {
+        if (err instanceof LoginRequired) {
+          delete state.tokens;
+          delete state.opened;
+          this.write(state);
+        }
+        throw err;
       }
     });
   }
@@ -216,13 +238,14 @@ export class OAuthSession {
     return send(await this.accessToken({ rejected: token }));
   }
 
+  // Signs in through the browser, one sign-in at a time on this computer. Its page opens by itself once per sign-out
+  // (state.opened): when the person leaves it, later sign-ins only hand out their link (status()).
   async ensureLogin() {
+    if (this.hasTokens()) return;
     if (this.login) return this.login;
     this.login = locked(this.lock, async () => {
       const state = this.read();
-      if (state.tokens && !state.refreshing) return;
-      delete state.tokens;
-      delete state.refreshing;
+      if (state.tokens) return;
       delete state.login;
       state.server = await discoverOAuthServerInfo(this.mcpUrl, { fetchFn: this.oauthFetch.bind(this) });
       const metadata = state.server.authorizationServerMetadata;
@@ -273,12 +296,14 @@ export class OAuthSession {
         const { authorizationUrl, codeVerifier } = await startAuthorization(state.server.authorizationServerUrl, {
           metadata, clientInformation: state.client, redirectUrl, scope: "sandbox", state: expectedState, resource: new URL(this.mcpUrl),
         });
+        const opened = state.opened;
+        state.opened = true;
         state.login = { pid: process.pid, url: authorizationUrl.href };
         this.write(state);
         this.log("Sign in to ParallelPreview:", authorizationUrl.href);
         timer = setTimeout(() => fail(new Error("ParallelPreview sign-in timed out. Call parallelpreview_connect to try again.")), 5 * 60_000);
         // Opening a browser may wait for its final page, which now waits for token exchange.
-        Promise.resolve().then(() => this.open(authorizationUrl.href)).catch(fail);
+        if (!opened) Promise.resolve().then(() => this.open(authorizationUrl.href)).catch(fail);
         const authorizationCode = await callback;
         const tokens = await exchangeAuthorization(state.server.authorizationServerUrl, {
           ...this.tokenOptions(state), authorizationCode, codeVerifier, redirectUri: redirectUrl,

@@ -124,6 +124,10 @@ func (s *Service) revokeGrant(c *gin.Context, grantID string) {
 	}
 }
 
+// refreshGrant exchanges a refresh token for a new pair. The token is spent once that pair is used: until then the
+// response may never have reached the client (a dropped connection, a computer that went to sleep), so the same token
+// gets another pair, which replaces the unused one. Any other token that was exchanged before counts as leaked and
+// revokes the grant, a replaced one included.
 func (s *Service) refreshGrant(c *gin.Context) {
 	ctx := c.Request.Context()
 	hash := keys.Hash(c.PostForm("refresh_token"))
@@ -133,18 +137,12 @@ func (s *Service) refreshGrant(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
+	// The exchanges of one grant run one after the other, so the next statement sees what the one before it left.
 	var grantID, tenant, clientID string
-	err = tx.QueryRowContext(ctx, `UPDATE oauth_refresh_tokens t SET used_at = now()
-		FROM oauth_grants g
-		WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now() AND g.id = t.grant_id AND g.revoked_at IS NULL
-		RETURNING t.grant_id, g.tenant_id, g.client_id`, hash).Scan(&grantID, &tenant, &clientID)
+	var revoked bool
+	err = tx.QueryRowContext(ctx, `SELECT id, tenant_id, client_id, revoked_at IS NOT NULL FROM oauth_grants
+		WHERE id = (SELECT grant_id FROM oauth_refresh_tokens WHERE token_hash = $1) FOR UPDATE`, hash).Scan(&grantID, &tenant, &clientID, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
-		tx.Rollback()
-		var used sql.NullTime
-		var g string
-		if e := s.DB.QueryRowContext(ctx, `SELECT grant_id, used_at FROM oauth_refresh_tokens WHERE token_hash = $1`, hash).Scan(&g, &used); e == nil && used.Valid {
-			s.revokeGrant(c, g) // A used refresh token showed up again: treat it as leaked
-		}
 		invalidGrant(c)
 		return
 	}
@@ -152,8 +150,29 @@ func (s *Service) refreshGrant(c *gin.Context) {
 		serverErr(c, err)
 		return
 	}
-	if cid := c.PostForm("client_id"); cid != "" && cid != clientID {
+	var expired, spent bool
+	err = tx.QueryRowContext(ctx, `SELECT t.expires_at <= now(), t.used_at IS NOT NULL AND (
+			EXISTS (SELECT 1 FROM oauth_refresh_tokens later WHERE later.grant_id = t.grant_id AND later.used_at > t.used_at)
+			OR NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.grant_id = t.grant_id AND k.last_used_at IS NULL))
+		FROM oauth_refresh_tokens t WHERE t.token_hash = $1`, hash).Scan(&expired, &spent)
+	if err != nil {
+		serverErr(c, err)
+		return
+	}
+	if spent {
+		tx.Rollback()
+		s.revokeGrant(c, grantID)
 		invalidGrant(c)
+		return
+	}
+	if cid := c.PostForm("client_id"); revoked || expired || (cid != "" && cid != clientID) {
+		invalidGrant(c)
+		return
+	}
+	// The grant's unused token, if any besides this one, belongs to the pair being replaced: it is dated before this one.
+	if _, err := tx.ExecContext(ctx, `UPDATE oauth_refresh_tokens SET used_at = CASE WHEN token_hash = $2 THEN clock_timestamp() ELSE now() END
+		WHERE grant_id = $1 AND (token_hash = $2 OR used_at IS NULL)`, grantID, hash); err != nil {
+		serverErr(c, err)
 		return
 	}
 	// Rotate: delete the old access key outright (so the table doesn't grow a row every hour), and clean up refresh
