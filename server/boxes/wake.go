@@ -113,6 +113,10 @@ func (s *Service) thawShared(ctx context.Context, a *Box) (*Box, error) {
 		if errors.As(t.err, &we) {
 			return nil, we
 		}
+		var back *boxBackError
+		if errors.As(t.err, &back) {
+			return nil, back
+		}
 		var ue *UserError
 		if errors.As(t.err, &ue) {
 			return nil, ue
@@ -149,6 +153,11 @@ func (s *Service) WakeForPerson(ctx context.Context, b *Box, touch bool) (*Box, 
 	}
 	if b.Asleep() {
 		fresh, err := s.thawShared(ctx, b)
+		var back *boxBackError
+		if errors.As(err, &back) {
+			// It came back from its saved /work instead of its memory; a person has no call to send again
+			fresh, err = s.store.Get(ctx, b.ID)
+		}
 		if err != nil {
 			return nil, err
 		}

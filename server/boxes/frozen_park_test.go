@@ -50,6 +50,8 @@ type parkHost struct {
 	stuck map[string]bool
 	// freeze500: freezes on this host answer HTTP 500 with this text and the box stays where it is
 	freeze500 string
+	// cold500: cold snapshots on this host answer HTTP 500 with this text; what is parked stays
+	cold500 string
 }
 
 // parkHostd is one server playing several hosts (told apart by hostd token). Export answers 202 the first time and 200 when done the second time; a thaw with source imports from the shared s3.
@@ -228,6 +230,10 @@ func (f *parkHostd) handler() http.Handler {
 			defer f.mu.Unlock()
 			if !slices.Contains(f.features[hostID], HostFeatureColdSnapshot) {
 				reply(404, map[string]string{"error": "not found"})
+				return
+			}
+			if st.cold500 != "" {
+				reply(500, map[string]string{"error": st.cold500})
 				return
 			}
 			if !st.parked[id] && (body.Source == "" || f.s3[body.Source] != id) {

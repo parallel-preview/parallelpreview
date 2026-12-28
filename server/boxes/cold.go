@@ -35,14 +35,16 @@ import (
 //     is stopped again.
 //   - If no cold snapshot can be taken (only old hostd versions, no image recorded for the box, S3 errors beyond
 //     coldSnapGiveUp), the box is reaped the plain way: the hot snapshot's export is kept for restoreWindow.
+//   - Until one of the two is on S3, the parked copy on the host is the only one: the box stays frozen there and both
+//     are tried again every round, for as long as an archive would have been kept (ColdRetention, reaper.reclaimFrozen).
 
 const (
 	// ColdRetention is how long a cold snapshot is kept: 7 days after archiving, the same for every account (ColdUntil).
 	// Cold snapshots use standard storage (Glacier bills at least 90 days, which a 7-day retention can't use).
 	// The MCP descriptions and docs quote this number.
 	ColdRetention = 7 * 24 * time.Hour
-	// coldSnapGiveUp: if a frozen box that is due for reaping still has no cold snapshot after this long, it is
-	// reaped the plain way (the hot snapshot's export is kept for restoreWindow).
+	// coldSnapGiveUp: if a frozen box that is due for reaping still has no cold snapshot after this long, its hot
+	// snapshot's export is as good, and it is reaped the plain way (the export is kept for restoreWindow).
 	coldSnapGiveUp = 2 * time.Hour
 	// coldRestoreWait: the longest a restore from a cold snapshot may take (download the diff, cold launch, boxd
 	// reports in, claim); also the boot deadline the reaper gives a restoring box.
@@ -225,21 +227,17 @@ type coldOutcome int
 const (
 	coldPending     coldOutcome = iota // still in progress (or this round failed; retried next round)
 	coldDone                           // taken; ready to archive
-	coldUnavailable                    // can't be taken: reap the plain way
+	coldUnavailable                    // nothing can take one right now: the export has to do
 )
 
 // coldStep is the reaper's step before reaping a frozen box: take the cold snapshot and record it once taken.
-// overdue is how long past its reap time the box is.
-func (s *Service) coldStep(ctx context.Context, b *Box, overdue time.Duration) coldOutcome {
+// The caller holds the thaw claim (Store.ClaimThaw).
+func (s *Service) coldStep(ctx context.Context, b *Box) coldOutcome {
 	if b.ColdURI != "" {
 		return coldDone // taken last round; archiving didn't finish
 	}
 	fs, ok := s.artifacts.(frozenStore)
 	if s.microvm == nil || !ok || b.PlacementKind != PlacementMicroVM || b.ImageID == "" {
-		return coldUnavailable
-	}
-	if overdue >= coldSnapGiveUp {
-		log.Printf("[reaper] box %s: no cold snapshot %s after it was due; stopping it the old way", b.ID, humanDuration(overdue.Round(time.Minute)))
 		return coldUnavailable
 	}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -254,15 +252,25 @@ func (s *Service) coldStep(ctx context.Context, b *Box, overdue time.Duration) c
 	case !done:
 		return coldPending
 	}
-	if err := s.store.SetCold(ctx, b.ID, res.URI, res.StoredBytes); err != nil {
-		// Someone woke the box just as the snapshot finished: it isn't needed
-		log.Printf("[reaper] box %s: keep its cold snapshot: %v", b.ID, err)
-		s.dropColdPrefix(ctx, b.ID, res.URI)
+	if err := s.recordCold(ctx, b, res); err != nil {
+		log.Printf("[reaper] box %s: %v", b.ID, err)
 		return coldPending
 	}
-	b.ColdURI, b.ColdBytes = res.URI, res.StoredBytes
 	log.Printf("[reaper] box %s: cold snapshot %s (%s stored, %s changed)", b.ID, res.URI, gib(res.StoredBytes), gib(res.DataBytes))
 	return coldDone
+}
+
+// recordCold records a finished cold snapshot on its box. A box that is no longer frozen was stopped meanwhile and doesn't
+// need it; on any other error it stays on S3, since the table may already point at it, and the next try records it.
+func (s *Service) recordCold(ctx context.Context, b *Box, res placement.ColdSnapResult) error {
+	if err := s.store.SetCold(ctx, b.ID, res.URI, res.StoredBytes); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.dropColdPrefix(ctx, b.ID, res.URI)
+		}
+		return fmt.Errorf("record its cold snapshot: %w", err)
+	}
+	b.ColdURI, b.ColdBytes = res.URI, res.StoredBytes
+	return nil
 }
 
 // archive reaps a frozen box for the idle rule (or because someone stopped it) and keeps its cold snapshot
@@ -365,7 +373,7 @@ func (s *Service) thawFromDisk(ctx context.Context, b *Box, cause error) (*Box, 
 	log.Printf("[boxes] box %s: %v; restarting it from its disk on another host", b.ID, cause)
 	deadline := s.clock().Add(coldMoveWait)
 	for {
-		switch s.coldStep(ctx, b, 0) {
+		switch s.coldStep(ctx, b) {
 		case coldDone:
 			reason := "its memory snapshot only resumes on " + hostFamily(b.InstanceType) + " hosts and none can take it; restarting it from its disk"
 			if err := s.archive(ctx, b, reason); err != nil {

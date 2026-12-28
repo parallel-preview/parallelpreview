@@ -98,27 +98,53 @@ func TestFrozenBoxThatNoHostCanThawRestartsFromItsWork(t *testing.T) {
 	}
 }
 
-// Cannot resume and /work cannot be taken either (the host cannot cold-snapshot): mark interrupted, say clearly /work was not recovered, and explain how to start again; never stuck in frozen.
-func TestFrozenBoxThatCannotBeSavedIsInterrupted(t *testing.T) {
+// Cannot resume, and /work cannot be taken right now either (no host can cold-snapshot): what is on the host is the only copy, so nothing is deleted, the handover keeps waiting,
+// and the caller is told that /work is still there and how to go on. Once a host can resume it again, so does the next call.
+func TestFrozenBoxThatCannotBeSavedYetStaysOnItsHost(t *testing.T) {
 	h := newHarness(t)
-	ctx := context.Background()
 	f := setupParkHosts(t, h, "h1", "h2")
 	fastRescue(t)
 	tenant, _ := seedTenant(t, h.pool, "tenant-rescue3", PlanPro, 3403)
 	b := frozenOn(t, h, tenant, "h1")
+	h.sql(`INSERT INTO reviews (id, box_id, tenant_id, status, what) VALUES ($1, $2, $3, 'waiting', 'try it')`, "rv-"+b.ID, b.ID, tenant.TenantID)
 	f.mu.Lock()
 	f.hosts["h1"].thaw500, f.hosts["h2"].thaw500 = socketErr, socketErr
 	f.mu.Unlock()
-	err := h.svc.Wake(ctx, b)
-	if err == nil || !strings.Contains(err.Error(), "could not be saved") {
-		t.Fatalf("the caller is told /work was not saved: %v", err)
+	wantNotSavedYet(t, h, f, "h1", b.ID)
+	f.mu.Lock()
+	f.hosts["h1"].thaw500, f.hosts["h2"].thaw500 = "", ""
+	f.mu.Unlock()
+	wantRuns(t, h, b.ID)
+}
+
+// wantNotSavedYet: a call on this frozen box, which can neither resume nor be saved, answers a 503 that says so and leaves the box, its files on host and its handover as they were.
+func wantNotSavedYet(t *testing.T, h *harness, f *parkHostd, host, id string) {
+	t.Helper()
+	ctx := context.Background()
+	b, _ := h.store.Get(ctx, id)
+	_, err := h.svc.Exec(WithToolCall(ctx), b, ExecRequest{Cmd: "echo first"})
+	var we *ThawWaitError
+	if !errors.As(err, &we) || we.Status != 503 {
+		t.Fatalf("want a 503 to try again later: %v", err)
 	}
-	got, _ := h.store.Get(ctx, b.ID)
-	if got.Status != StatusInterrupted || !strings.Contains(got.StatusReason, "frozen state") {
-		t.Fatalf("the box must not stay frozen: status=%s reason=%q", got.Status, got.StatusReason)
+	for _, text := range []string{"Nothing was deleted", "/work is still on its host", "send it again", "sandbox_stop"} {
+		if !strings.Contains(we.Msg, text) {
+			t.Fatalf("the caller should be told %q: %s", text, we.Msg)
+		}
 	}
-	// It can be started again (restore must not refuse it as "frozen, not stopped")
-	if _, err := h.svc.Restore(ctx, tenant, b.ID); err == nil || strings.Contains(err.Error(), "not stopped") || !strings.Contains(err.Error(), "sandbox_start") {
-		t.Fatalf("restore must no longer be refused as frozen, and must say how to start it again: %v", err)
+	wantKept(t, h, f, host, id)
+}
+
+func wantKept(t *testing.T, h *harness, f *parkHostd, host, id string) {
+	t.Helper()
+	ctx := context.Background()
+	if got, _ := h.store.Get(ctx, id); got.Status != StatusFrozen {
+		t.Fatalf("the box stays frozen: %s %q", got.Status, got.StatusReason)
+	}
+	if n := f.called(host + " DELETE /v1/boxes/" + id); n != 0 {
+		t.Fatalf("its files on %s are the only copy and were deleted: %v", host, f.calls)
+	}
+	if rv, err := h.store.GetWaitingReviewByBox(ctx, id); err != nil || rv == nil {
+		t.Fatalf("its review keeps waiting: %v", err)
 	}
 }

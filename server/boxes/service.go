@@ -1112,7 +1112,8 @@ func (s *Service) Thaw(ctx context.Context, b *Box) (*Box, error) {
 		if err != nil {
 			return nil, err
 		}
-		if cur.Status != StatusFrozen {
+		// stopping: whoever holds it is archiving it (rescueThaw, reaper.reclaimFrozen); how that ends decides what the caller does next (awake)
+		if cur.Status != StatusFrozen && cur.Status != StatusStopping {
 			return cur, nil
 		}
 		select {
@@ -1295,15 +1296,16 @@ func (s *Service) ready(ctx context.Context, b *Box) error {
 // If the reaper is already freezing it (BeginFreeze held, not done), wait for the freeze and then resume, rather than send the call into a box mid-snapshot.
 // The reaper itself (phones still idle) and people's actions in the app do not record use and leave the AI's state unchanged.
 func (s *Service) awake(ctx context.Context, b *Box) error {
-	// Archived (or being restored from a cold snapshot): restore first, then continue as an ordinary box (cold.go)
-	if b.Archived() || b.RestoringCold() {
-		fresh, err := s.restoreCold(ctx, b)
-		if err != nil {
-			return err
-		}
-		*b = *fresh
-	}
 	for {
+		// Archived (or being restored from a cold snapshot): restore first, then continue as an ordinary box (cold.go).
+		// A frozen box can be archived while the thaw below waits for its turn, so this is looked at every time round.
+		if b.Archived() || b.RestoringCold() {
+			fresh, err := s.restoreCold(ctx, b)
+			if err != nil {
+				return err
+			}
+			*b = *fresh
+		}
 		if b.Status == StatusFrozen {
 			// A frozen box must be woken to act, and waking starts billing: boxes charged by credits (opened by host-app work, or direct use after charging started) may not wake when the billing provider says credits ran out, or running out of credits would mean nothing.
 			gate, err := s.creditGate(ctx, b.TenantID, b.Employee, b.System)
@@ -1318,6 +1320,9 @@ func (s *Service) awake(ctx context.Context, b *Box) error {
 				return err
 			}
 			*b = *fresh
+			if b.Archived() || b.RestoringCold() {
+				continue
+			}
 		}
 		if b.Status != StatusReady && b.Status != StatusTakeover {
 			break

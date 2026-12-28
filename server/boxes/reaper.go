@@ -55,6 +55,8 @@ type Reaper struct {
 	freezeFails sync.Map
 	// finishing records which boxes are being finished up in the background (finishStop), one run per box at a time.
 	finishing sync.Map
+	// unsaved tracks, per due box that has no copy on S3 long after it was due, when to try saving it next (unsavedRetryEvery).
+	unsaved sync.Map
 }
 
 // freezeFailLimit: after this many idle-freeze failures in a row, pause freezeFailBackoff before retrying. A freeze timeout waits 4 minutes on hostd and a reaper round runs serially,
@@ -369,12 +371,36 @@ func humanDuration(d time.Duration) string {
 // The due time is the same as sandbox_status stopsAt (Service.idleStopAt). Boxes awaiting review are reclaimed too (waiting for review must not hold a box
 // and keep billing): with a cold snapshot it is archived and the handover stays awaiting review, restored when the review link is opened; otherwise it is reclaimed and the handover voided.
 // Before reclaiming, make sure an export exists on S3: within restoreWindow, sandbox_start { restore } brings the box back from it.
+//
+// Until one of the two is on S3, the parked copy on the host is all there is of the box: it stays there and both are tried again every round, after coldSnapGiveUp every unsavedRetryEvery.
+// Only when that has failed for ColdRetention, as long as an archive would have been kept, is the box reclaimed without a copy.
+//
+// It holds the thaw claim, as a call that brings the box back does (Service.Thaw): both save /work to the same place and then give up the parked copy, so they take turns.
 func (r *Reaper) reclaimFrozen(ctx context.Context, b *Box) {
 	s := r.svc
+	if at, ok := s.idleStopAt(b); !ok || s.now().Before(at) || (s.now().Sub(at) >= coldSnapGiveUp && r.unsavedBackingOff(b.ID, s.now())) {
+		return
+	}
+	if claimed, err := s.store.ClaimThaw(ctx, b.ID, reclaimClaimTTL); err != nil || !claimed {
+		if err != nil {
+			log.Printf("[reaper] claim frozen %s to reclaim it: %v", b.ID, err)
+		}
+		return // being woken: the next round looks again
+	}
+	defer func() {
+		if err := s.store.ReleaseThaw(context.WithoutCancel(ctx), b.ID); err != nil {
+			log.Printf("[reaper] release the claim of %s: %v", b.ID, err)
+		}
+	}()
+	b, err := s.store.Get(ctx, b.ID)
+	if err != nil {
+		log.Printf("[reaper] read frozen box before reclaiming it: %v", err)
+		return
+	}
 	now := s.now()
 	at, ok := s.idleStopAt(b)
-	if !ok || now.Before(at) {
-		return
+	if b.Status != StatusFrozen || !ok || now.Before(at) {
+		return // used since the list was read
 	}
 	var reason string
 	if stopRequested(b) {
@@ -390,40 +416,62 @@ func (r *Reaper) reclaimFrozen(ctx context.Context, b *Box) {
 	} else {
 		reason = fmt.Sprintf("frozen and unused for %s; frozen boxes are kept %s after their last use", now.Sub(lastUse(b)).Round(time.Minute), humanDuration(s.frozenRetention))
 	}
-	// Take a cold snapshot first and archive once done (later opens restore from it, cold.go); only if that fails, reclaim as before, keeping the hot snapshot export for restoreWindow.
-	switch s.coldStep(ctx, b, now.Sub(at)) {
-	case coldPending:
-		return
+	overdue := now.Sub(at)
+	switch s.coldStep(ctx, b) {
 	case coldDone:
 		if err := s.archive(ctx, b, reason); err != nil {
 			log.Printf("[reaper] archive frozen %s: %v", b.ID, err)
 		}
 		return
+	case coldPending:
+		if overdue < coldSnapGiveUp {
+			return
+		}
 	}
-	if !r.exportedForRestore(ctx, b, now.Sub(at)) {
-		return
+	if !r.exportedForRestore(ctx, b) {
+		if overdue < ColdRetention {
+			if overdue >= coldSnapGiveUp {
+				r.unsaved.Store(b.ID, now.Add(unsavedRetryEvery))
+				log.Printf("[reaper] ALERT frozen %s has been due for %s and could be neither archived nor exported; its copy stays at %s until %s, trying again in %s",
+					b.ID, humanDuration(overdue.Round(time.Minute)), b.PlacementRef, at.Add(ColdRetention).UTC().Format(time.RFC3339), humanDuration(unsavedRetryEvery))
+			}
+			return
+		}
+		log.Printf("[reaper] ALERT frozen %s could not be saved in the %s since it was due; reclaiming it without a copy", b.ID, humanDuration(ColdRetention))
 	}
 	if err := s.stopIdle(ctx, b, reason); err != nil {
 		log.Printf("[reaper] reclaim frozen %s: %v", b.ID, err)
 	}
 }
 
-// exportBeforeReclaimMax: how much longer a due frozen box that is not exported yet (idleTimeoutMin shorter than the background export wait) is kept waiting for its export.
-const exportBeforeReclaimMax = 30 * time.Minute
+const (
+	// reclaimClaimTTL: how long reclaimFrozen holds the thaw claim if control dies in between (a cold snapshot step and an export step take at most 30 seconds each;
+	// after that the box is stopping, and nothing can thaw it).
+	reclaimClaimTTL = 3 * time.Minute
+	// unsavedRetryEvery: how often a box that still has no copy on S3 coldSnapGiveUp after it was due is tried again. Each try reads its whole disk, which every round would keep its host busy;
+	// a snapshot started by one try is picked up by the next.
+	unsavedRetryEvery = time.Hour
+)
 
-// exportedForRestore reports whether this frozen box can be reclaimed this round: an export is on S3, or none is possible (host gone, export unsupported, box no longer on the host),
-// or exportBeforeReclaimMax has already passed. Otherwise it asks the host to export (in the background) and does not reclaim this round.
-func (r *Reaper) exportedForRestore(ctx context.Context, b *Box, overdue time.Duration) bool {
+// unsavedBackingOff: this box could not be saved for long, and unsavedRetryEvery has not passed since the last try.
+func (r *Reaper) unsavedBackingOff(id string, now time.Time) bool {
+	until, ok := r.unsaved.Load(id)
+	return ok && now.Before(until.(time.Time))
+}
+
+// exportedForRestore reports whether nothing would be lost by reclaiming this frozen box: its export is on S3, or there is nothing to export (host gone, box no longer on the host,
+// a host too old to export). Otherwise it asks the host to export (in the background) and answers false.
+func (r *Reaper) exportedForRestore(ctx context.Context, b *Box) bool {
 	s := r.svc
 	if b.ParkedURI != "" || s.microvm == nil {
 		return true
 	}
-	if overdue >= exportBeforeReclaimMax {
-		log.Printf("[reaper] frozen %s still not exported %s after it was due; reclaiming it without a copy", b.ID, humanDuration(overdue.Round(time.Minute)))
-		return true
-	}
 	h, err := s.microvm.hostOf(ctx, b)
-	if err != nil || h.State == HostGone || !h.HasFeature(HostFeatureExportFrozen) {
+	if err != nil {
+		log.Printf("[reaper] find the host of frozen %s: %v", b.ID, err)
+		return errors.Is(err, ErrNotFound)
+	}
+	if h.State == HostGone || !h.HasFeature(HostFeatureExportFrozen) {
 		return true
 	}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)

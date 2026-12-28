@@ -173,39 +173,51 @@ func TestIdleFreezeOfAHungVMKeepsItsDisk(t *testing.T) {
 	}
 }
 
-// S3 cannot be read while looking for an earlier export: nothing is decided, and the copy on the host is not dropped.
-func TestDeadBoxKeepsItsDiskWhileS3CannotBeRead(t *testing.T) {
+// S3 cannot be read. While the disk is on its host, the box stays there and comes back from it later; once the host no longer has it, whether an earlier export is left
+// cannot be told, so nothing is decided either: the box is not interrupted until S3 has answered.
+func TestDeadBoxIsNotDecidedOnWhileS3CannotBeRead(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	f, fe := coldHosts(t, h, "h1")
 	fastRescue(t)
 	tenant, _ := seedTenant(t, h.pool, "tenant-unanswering4", PlanPro, 3724)
-	b, err := h.svc.Start(ctx, tenant, StartRequest{})
-	if err != nil {
-		t.Fatal(err)
+	onH1 := func(id string) []HostVMReport {
+		return []HostVMReport{{VMID: id, State: "frozen", Parked: true, DiskOnly: true}}
 	}
-	f.parkDead("h1", b.ID)
+
+	b := deadBox(t, h, f, tenant)
 	f.mu.Lock()
 	f.features["h1"] = nil // no host can take a cold snapshot right now
 	f.mu.Unlock()
-	f.reportVMs(t, "h1", []HostVMReport{{VMID: b.ID, State: "frozen", Parked: true, DiskOnly: true}})
-	dead := waitStatus(t, h.store, b.ID, StatusFrozen)
+	f.reportVMs(t, "h1", onH1(b.ID))
 	h.svc.artifacts = unreadableExports{fe}
-	if _, err := h.svc.Exec(WithToolCall(ctx), dead, ExecRequest{Cmd: "echo first"}); err == nil || !strings.Contains(err.Error(), "S3 is down") {
-		t.Fatalf("the call fails and says why: %v", err)
-	}
-	if got, _ := h.store.Get(ctx, b.ID); got.Status != StatusFrozen || f.called("DELETE /v1/boxes/"+b.ID) != 0 {
-		t.Fatalf("its disk stays on the host: %s %q %v", got.Status, got.StatusReason, f.calls)
-	}
+	wantNotSavedYet(t, h, f, "h1", b.ID)
 	h.svc.artifacts = fe
 	f.mu.Lock()
 	f.features["h1"] = []string{HostFeatureColdSnapshot, HostFeatureParkDead}
 	f.mu.Unlock()
-	f.reportVMs(t, "h1", []HostVMReport{{VMID: b.ID, State: "frozen", Parked: true, DiskOnly: true}})
+	f.reportVMs(t, "h1", onH1(b.ID))
 	cur, _ := h.store.Get(ctx, b.ID)
-	_, err = h.svc.Exec(WithToolCall(ctx), cur, ExecRequest{Cmd: "echo second"})
+	_, err := h.svc.Exec(WithToolCall(ctx), cur, ExecRequest{Cmd: "echo second"})
 	wantConflict(t, err, "/work", "send it again")
 	wantRuns(t, h, b.ID)
+
+	gone := deadBox(t, h, f, tenant)
+	f.loseVM("h1", gone.ID)
+	h.svc.artifacts = unreadableExports{fe}
+	if _, err := h.svc.Exec(WithToolCall(ctx), gone, ExecRequest{Cmd: "echo first"}); err == nil || !strings.Contains(err.Error(), "S3 is down") {
+		t.Fatalf("the call fails and says why: %v", err)
+	}
+	if got, _ := h.store.Get(ctx, gone.ID); got.Status != StatusFrozen {
+		t.Fatalf("not decided yet: %s %q", got.Status, got.StatusReason)
+	}
+	h.svc.artifacts = fe
+	if _, err := h.svc.Exec(WithToolCall(ctx), gone, ExecRequest{Cmd: "echo second"}); err == nil {
+		t.Fatal("nothing is left of the box")
+	}
+	if got, _ := h.store.Get(ctx, gone.ID); got.Status != StatusInterrupted {
+		t.Fatalf("nothing on the host and nothing on S3: %s %q", got.Status, got.StatusReason)
+	}
 }
 
 // unreadableExports is an artifacts store whose list of exports cannot be read.

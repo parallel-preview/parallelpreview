@@ -49,7 +49,7 @@ func lostCopyAt(b *Box) (time.Time, bool) {
 
 // lostCopyNotice tells the caller that the box is back, but as it was at that moment, and that this call did not run.
 func lostCopyNotice(id string, at time.Time) error {
-	return userErr(409, "box %s lost its machine (its VM and disk are gone from the host), so it was brought back from the last copy saved to S3, from %s. "+
+	return boxBack("box %s lost its machine (its VM and disk are gone from the host), so it was brought back from the last copy saved to S3, from %s. "+
 		"/work is back as it was at that moment; everything after that is gone. "+
 		"The box is ready again at the same id and URLs: this call did not run. Check /work, then send it again.", id, at.UTC().Format(time.RFC3339))
 }
