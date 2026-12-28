@@ -1957,9 +1957,9 @@ func (s *Service) mapBoxdError(ctx context.Context, b *Box, err error) error {
 		defer cancel()
 		if fresh, gerr := s.store.Get(readCtx, b.ID); gerr == nil {
 			if fresh.Status == StatusFrozen {
-				// A spot rescue (or idle freeze) froze it mid-call: /work and its processes remain, and calling again resumes it
-				return userErr(409, "box %s was frozen while this call was running (%s); /work and its processes are kept. "+
-					"Call again and it resumes, on another host if this one is going away", b.ID, fresh.StatusReason)
+				// A spot rescue or idle freeze froze it mid-call, or its VM died and only its disk is left: /work remains either way, its processes may not
+				return userErr(409, "box %s was frozen while this call was running (%s); /work is kept. "+
+					"Call again and it comes back, on another host if this one is going away; sandbox_procs lists what is still running in it", b.ID, fresh.StatusReason)
 			}
 			if oerr := s.operable(fresh); oerr != nil {
 				return s.withSavedWork(readCtx, fresh, oerr)

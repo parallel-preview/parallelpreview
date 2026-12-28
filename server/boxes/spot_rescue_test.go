@@ -263,6 +263,10 @@ func TestRescueFreezeEndsCallsInFlight(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "was frozen while this call was running") {
 			t.Fatalf("exec should say the box was frozen: %v", err)
 		}
+		// The same answer covers a box whose VM died, where only /work is left
+		if !strings.Contains(err.Error(), "/work is kept") || strings.Contains(err.Error(), "processes are kept") {
+			t.Fatalf("exec should promise /work and nothing more: %v", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("exec still waits for a frozen box")
 	}
