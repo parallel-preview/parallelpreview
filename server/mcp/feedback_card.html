@@ -237,7 +237,8 @@
     return (reports || []).some(function (id) { return !autoSent[id]; });
   }
   // deliver posts the sentence with MCP Apps' ui/message on every host. ChatGPT's own window.openai.sendFollowUpMessage is not an
-  // alternative: in its Android app (1.2026.349) that call resolves, yet no message appears and the AI never starts.
+  // alternative: in its Android app (1.2026.349) that call resolves, yet the AI never starts unless the person tapped the card.
+  // Neither call's result says whether the AI started; only the report being read does (delivered in the state from control).
   function deliver(text) {
     return rpc('ui/message', { role: 'user', content: [{ type: 'text', text: text }] }, 15000).then(function (r) {
       if (r && r.isError) throw new Error('the host refused the message');
