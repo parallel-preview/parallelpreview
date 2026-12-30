@@ -296,37 +296,42 @@ func (s *Signer) VerifyReviewMailOffToken(token string) (string, error) {
 // ---- Speech-to-text tokens ----
 // A browser WebSocket cannot carry an Authorization header: the app first exchanges its session for a one-minute token, then opens /v1/transcription with it.
 
-const transcriptionTokenVersion = "tr1"
+// Its version says who is talking: the account's owner, or someone else it lets talk (a design page opened without
+// signing in).
+const (
+	transcriptionOwnerVersion = "tr1"
+	transcriptionGuestVersion = "tg1"
+)
 
 // TranscriptionTokenTTL is a speech-to-text token's lifetime: the connection is opened right after getting it.
 const TranscriptionTokenTTL = time.Minute
 
-func transcriptionPayload(tenantID string, exp time.Time) string {
-	return transcriptionTokenVersion + "." + tenantID + "." + strconv.FormatInt(exp.Unix(), 10)
-}
-
-func (s *Signer) MintTranscriptionToken(tenantID string, exp time.Time) string {
-	p := transcriptionPayload(tenantID, exp)
+func (s *Signer) MintTranscriptionToken(tenantID string, owner bool, exp time.Time) string {
+	version := transcriptionGuestVersion
+	if owner {
+		version = transcriptionOwnerVersion
+	}
+	p := version + "." + tenantID + "." + strconv.FormatInt(exp.Unix(), 10)
 	return p + "." + signPayload(s.derive("transcription", tenantID), p)
 }
 
-// VerifyTranscriptionToken checks the signature and expiry and returns which tenant the token was issued to.
-func (s *Signer) VerifyTranscriptionToken(token string, now time.Time) (string, error) {
+// VerifyTranscriptionToken checks the signature and expiry and returns which tenant the token was issued to, and
+// whether to its owner.
+func (s *Signer) VerifyTranscriptionToken(token string, now time.Time) (tenantID string, owner bool, err error) {
 	parts := strings.Split(token, ".")
-	if len(parts) != 4 || parts[0] != transcriptionTokenVersion || parts[1] == "" || parts[3] == "" {
-		return "", ErrTokenFormat
+	if len(parts) != 4 || (parts[0] != transcriptionOwnerVersion && parts[0] != transcriptionGuestVersion) || parts[1] == "" || parts[3] == "" {
+		return "", false, ErrTokenFormat
 	}
 	expUnix, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
-		return "", ErrTokenFormat
+		return "", false, ErrTokenFormat
 	}
-	exp := time.Unix(expUnix, 0)
-	want := signPayload(s.derive("transcription", parts[1]), transcriptionPayload(parts[1], exp))
+	want := signPayload(s.derive("transcription", parts[1]), strings.Join(parts[:3], "."))
 	if subtle.ConstantTimeCompare([]byte(want), []byte(parts[3])) != 1 {
-		return "", ErrTokenSig
+		return "", false, ErrTokenSig
 	}
-	if !now.Before(exp) {
-		return "", ErrTokenExpired
+	if !now.Before(time.Unix(expUnix, 0)) {
+		return "", false, ErrTokenExpired
 	}
-	return parts[1], nil
+	return parts[1], parts[0] == transcriptionOwnerVersion, nil
 }

@@ -38,7 +38,7 @@ func TestReviewAccessTokenPurposeAndBindings(t *testing.T) {
 		{"expired", "box-a", token, now.Add(time.Hour), ErrTokenExpired},
 		{"view purpose", "box-a", s.MintViewToken("box-a", now.Add(time.Hour)), now, ErrTokenFormat},
 		{"takeover purpose", "box-a", s.MintTakeoverToken("box-a", now.Add(time.Hour), "review-a"), now, ErrTokenFormat},
-		{"transcription purpose", "box-a", s.MintTranscriptionToken("box-a", now.Add(time.Hour)), now, ErrTokenFormat},
+		{"transcription purpose", "box-a", s.MintTranscriptionToken("box-a", true, now.Add(time.Hour)), now, ErrTokenFormat},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.VerifyReviewAccessToken(tc.box, tc.token, tc.now); !errors.Is(err, tc.want) {
@@ -52,7 +52,7 @@ func TestReviewAccessTokenPurposeAndBindings(t *testing.T) {
 	if _, err := s.VerifyTakeoverToken("box-a", token, now); err == nil {
 		t.Fatal("review capability accepted as general takeover token")
 	}
-	if _, err := s.VerifyTranscriptionToken(token, now); err == nil {
+	if _, _, err := s.VerifyTranscriptionToken(token, now); err == nil {
 		t.Fatal("review capability accepted as tenant transcription token")
 	}
 }

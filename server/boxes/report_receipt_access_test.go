@@ -48,7 +48,7 @@ func TestReportReceiptTokenPurposeAndExactBindings(t *testing.T) {
 	if _, err := s.VerifyTakeoverToken("box-a", token, now); err == nil {
 		t.Fatal("receipt became takeover capability")
 	}
-	if _, err := s.VerifyTranscriptionToken(token, now); err == nil {
+	if _, _, err := s.VerifyTranscriptionToken(token, now); err == nil {
 		t.Fatal("receipt became transcription capability")
 	}
 }

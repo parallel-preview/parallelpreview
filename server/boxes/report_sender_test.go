@@ -270,7 +270,7 @@ func TestDesignFeedbackFromAnyoneWithTheLinkAgainstPostgres(t *testing.T) {
 	if code != http.StatusOK || json.Unmarshal([]byte(body), &voice) != nil {
 		t.Fatalf("guest voice token: %d %s", code, body)
 	}
-	if voiceTenant, err := h.signer.VerifyTranscriptionToken(voice.Token, h.svc.now()); err != nil || voiceTenant != tenant.TenantID {
+	if voiceTenant, owner, err := h.signer.VerifyTranscriptionToken(voice.Token, h.svc.now()); err != nil || voiceTenant != tenant.TenantID || owner {
 		t.Fatalf("guest voice is kept under the owner: %q %v", voiceTenant, err)
 	}
 	if code, _ := h.call(h.rest, http.MethodPost, "/v1/designs/dsg_nosuchdesign/transcription/token", "", nil, nil); code != http.StatusNotFound {

@@ -6,9 +6,9 @@ import { resolveAppLang, type AppLang } from '../i18n/config';
 type LanguageApi = Pick<typeof api, 'me' | 'setLanguage'>;
 
 // syncAccountLanguage: saves the interface language back to the account when it differs from the stored one (control's tenants.language).
-// The account language decides which language speech-to-text recognizes, whether Traditional Chinese accounts get Taiwan-standard characters,
-// and the language the AI writes its explanations in;
-// an account with none saved ('') gets Simplified characters when speaking Chinese. Returns whether it saved.
+// The account language is what its owner is expected to speak (English aside, which is also saved for every language the
+// app has no words in: the browser's languages decide then), and the language the AI writes its explanations in.
+// Returns whether it saved.
 export async function syncAccountLanguage(token: string, language: AppLang, client: LanguageApi = api): Promise<boolean> {
   const me = await client.me(token);
   if (me.tenant.language === language) return false;

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,13 +19,13 @@ import (
 	"github.com/parallel-preview/parallelpreview/server/ai"
 )
 
-type fakeModel func(wav []byte, language, hint string) (string, error)
+type fakeModel func(wav []byte, languages []string, hint string) (string, error)
 
-func (f fakeModel) Transcribe(_ context.Context, wav []byte, language, hint string) (string, error) {
-	return f(wav, language, hint)
+func (f fakeModel) Transcribe(_ context.Context, wav []byte, languages []string, hint string) (string, error) {
+	return f(wav, languages, hint)
 }
 
-func dial(t *testing.T, s Sentences, language string, preview bool) *websocket.Conn {
+func dial(t *testing.T, s Sentences, languages []string, preview bool) *websocket.Conn {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -32,7 +33,7 @@ func dial(t *testing.T, s Sentences, language string, preview bool) *websocket.C
 			return
 		}
 		defer conn.Close()
-		_ = s.Relay(r.Context(), conn, "t1", language, preview)
+		_ = s.Relay(r.Context(), conn, "t1", languages, preview)
 	}))
 	t.Cleanup(srv.Close)
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
@@ -64,12 +65,13 @@ func hear(t *testing.T, c *websocket.Conn) event {
 
 func TestTraditionalChineseAccountsReadTraditionalCharacters(t *testing.T) {
 	const simplified = "按钮反应，按下预约之后，要等一秒多才会变。"
-	for language, want := range map[string]string{"zh-Hant": "按鈕反應，按下預約之後，要等一秒多才會變。", "en": simplified} {
-		conn := dial(t, Sentences{fakeModel(func([]byte, string, string) (string, error) { return simplified, nil })}, language, false)
+	const inTraditional = "按鈕反應，按下預約之後，要等一秒多才會變。"
+	for languages, want := range map[string]string{"zh-Hant": inTraditional, "en,zh-Hant": inTraditional, "en": simplified, "ja,zh-Hant": simplified, "": simplified} {
+		conn := dial(t, Sentences{fakeModel(func([]byte, []string, string) (string, error) { return simplified, nil })}, strings.Split(languages, ","), false)
 		say(t, conn, []byte{1, 1})
 		hear(t, conn) // committed
 		if got := *hear(t, conn).Transcript; got != want {
-			t.Errorf("%s: %q", language, got)
+			t.Errorf("%s: %q", languages, got)
 		}
 	}
 	for _, same := range []string{"按下預約之後，要等一秒多才會變，先讓按鈕馬上有反應。", "皇后的頭髮乾了，裡面只剩一隻。", "Tap Book, then 確認"} {
@@ -81,9 +83,9 @@ func TestTraditionalChineseAccountsReadTraditionalCharacters(t *testing.T) {
 
 func TestEachSentenceComesBackAsText(t *testing.T) {
 	first := make(chan struct{})
-	conn := dial(t, Sentences{fakeModel(func(wav []byte, language, hint string) (string, error) {
-		if language != "zh" || hint == "" || string(wav[:4]) != "RIFF" || len(wav) != 44+4 {
-			t.Errorf("language=%q hint=%q wav=%d bytes", language, hint, len(wav))
+	conn := dial(t, Sentences{fakeModel(func(wav []byte, languages []string, hint string) (string, error) {
+		if !slices.Equal(languages, []string{"zh", "en"}) || hint == "" || string(wav[:4]) != "RIFF" || len(wav) != 44+4 {
+			t.Errorf("languages=%q hint=%q wav=%d bytes", languages, hint, len(wav))
 		}
 		if bytes.HasSuffix(wav, []byte{1, 1, 1, 1}) {
 			<-first
@@ -91,7 +93,7 @@ func TestEachSentenceComesBackAsText(t *testing.T) {
 		}
 		defer close(first)
 		return "顏色也不對", nil
-	})}, "zh-Hant", false)
+	})}, []string{"zh-Hant", "en"}, false)
 	say(t, conn, []byte{1, 1, 1, 1})
 	say(t, conn, []byte{2, 2, 2, 2})
 
@@ -114,13 +116,13 @@ func TestEachSentenceComesBackAsText(t *testing.T) {
 
 func TestAFailedSentenceSaysSoAndTheNextStillWorks(t *testing.T) {
 	calls := 0
-	conn := dial(t, Sentences{fakeModel(func([]byte, string, string) (string, error) {
+	conn := dial(t, Sentences{fakeModel(func([]byte, []string, string) (string, error) {
 		calls++
 		if calls == 1 {
 			return "", errors.New("down")
 		}
 		return "ok", nil
-	})}, "en", false)
+	})}, []string{"en"}, false)
 	say(t, conn, []byte{1, 1})
 	if e := hear(t, conn); e.Type != "input_audio_buffer.committed" {
 		t.Fatalf("event %+v", e)
@@ -135,25 +137,45 @@ func TestAFailedSentenceSaysSoAndTheNextStillWorks(t *testing.T) {
 	}
 }
 
+func TestOnlyALikelyChineseSpeakerGetsTheChineseHint(t *testing.T) {
+	for _, languages := range [][]string{{"th", "en"}, {"en", "zh-Hant"}, nil} {
+		if codes, hint := modelLanguages(languages); hint != "" || len(codes) != len(languages) {
+			t.Errorf("%q: %q %q", languages, codes, hint)
+		}
+	}
+}
+
 func TestOpenAITranscriptionRequest(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/audio/transcriptions" || r.Header.Get("Authorization") != "Bearer k" {
-			t.Errorf("%s %s", r.URL.Path, r.Header.Get("Authorization"))
+	for _, tc := range []struct {
+		model, sent string
+		languages   []string
+		want, one   []string // languages[], language
+	}{
+		{"", ai.DefaultSpeechModel, []string{"ja"}, []string{"ja"}, nil},
+		{"", ai.DefaultSpeechModel, []string{"ar", "en"}, []string{"ar", "en"}, nil},
+		{"", ai.DefaultSpeechModel, nil, nil, nil},
+		{"whisper-1", "whisper-1", []string{"ja"}, nil, []string{"ja"}},
+		{"whisper-1", "whisper-1", []string{"ar", "en"}, nil, nil},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/audio/transcriptions" || r.Header.Get("Authorization") != "Bearer k" {
+				t.Errorf("%s %s", r.URL.Path, r.Header.Get("Authorization"))
+			}
+			file, _, err := r.FormFile("file")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			wav, _ := io.ReadAll(file)
+			if r.FormValue("model") != tc.sent || !slices.Equal(r.Form["languages[]"], tc.want) || !slices.Equal(r.Form["language"], tc.one) || r.Form.Has("prompt") || string(wav) != "wav" {
+				t.Errorf("%s %q: form %v, file %q", tc.model, tc.languages, r.Form, wav)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": " はい "})
+		}))
+		text, err := (&ai.OpenAI{APIKey: "k", BaseURL: srv.URL + "/v1/", SpeechModel: tc.model}).Transcribe(context.Background(), []byte("wav"), tc.languages, "")
+		srv.Close()
+		if err != nil || text != "はい" {
+			t.Fatalf("%q %v", text, err)
 		}
-		file, _, err := r.FormFile("file")
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		wav, _ := io.ReadAll(file)
-		if r.FormValue("model") != ai.DefaultSpeechModel || r.FormValue("language") != "ja" || r.Form.Has("prompt") || string(wav) != "wav" {
-			t.Errorf("form %v, file %q", r.Form, wav)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"text": " はい "})
-	}))
-	defer srv.Close()
-	text, err := (&ai.OpenAI{APIKey: "k", BaseURL: srv.URL + "/v1/"}).Transcribe(context.Background(), []byte("wav"), "ja", "")
-	if err != nil || text != "はい" {
-		t.Fatalf("%q %v", text, err)
 	}
 }

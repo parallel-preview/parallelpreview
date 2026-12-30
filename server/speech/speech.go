@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -32,7 +33,7 @@ const (
 
 // Transcriber turns one WAV recording into text.
 type Transcriber interface {
-	Transcribe(ctx context.Context, wav []byte, language, hint string) (string, error)
+	Transcribe(ctx context.Context, wav []byte, languages []string, hint string) (string, error)
 }
 
 // Sentences answers a transcription WebSocket sentence by sentence.
@@ -50,9 +51,10 @@ type eventError struct {
 	Message string `json:"message"`
 }
 
-// Relay serves one app connection until it closes. preview asks for words while a sentence is still being said,
+// Relay serves one app connection until it closes. languages are what the person may be speaking, likeliest first
+// (lang.Spoken describes them), none to let the model tell. preview asks for words while a sentence is still being said,
 // which this kind of transcription cannot give: that connection stays open and silent.
-func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID, language string, preview bool) error {
+func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID string, languages []string, preview bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	client.SetReadLimit(maxSentence * 2)
@@ -68,7 +70,7 @@ func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID, 
 		defer writing.Unlock()
 		_ = client.WriteJSON(e)
 	}
-	iso, hint := modelLanguage(language)
+	codes, hint := modelLanguages(languages)
 	for n := 1; ; {
 		_, raw, err := client.ReadMessage()
 		if err != nil {
@@ -98,7 +100,7 @@ func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID, 
 				defer working.Done()
 				slots <- struct{}{}
 				defer func() { <-slots }()
-				text, err := s.Transcriber.Transcribe(ctx, wav, iso, hint)
+				text, err := s.Transcriber.Transcribe(ctx, wav, codes, hint)
 				if err != nil {
 					if ctx.Err() == nil {
 						log.Printf("[speech] tenant=%s: %v", tenantID, err)
@@ -106,7 +108,7 @@ func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID, 
 					}
 					return
 				}
-				if lang.Normalize(language) == lang.ZhHant {
+				if chinese(languages) {
 					text = traditional(text)
 				}
 				send(event{Type: "conversation.item.input_audio_transcription.completed", ItemID: item, Transcript: &text})
@@ -115,15 +117,26 @@ func (s Sentences) Relay(ctx context.Context, client *websocket.Conn, tenantID, 
 	}
 }
 
-// modelLanguage is an account language as a transcription model takes it: ISO 639-1, plus a hint for the script (which
-// the model follows most of the time: see traditional).
-func modelLanguage(language string) (iso, hint string) {
-	switch l := lang.Normalize(language); l {
-	case lang.ZhHant:
-		return "zh", "以下是台灣人說的話，用繁體中文寫下來。"
-	default:
-		return l, ""
+// modelLanguages are the languages as a transcription model takes them: ISO 639-1, plus, for someone likeliest to speak
+// Chinese, a hint for the script (which the model follows most of the time: see traditional).
+func modelLanguages(languages []string) (codes []string, hint string) {
+	for _, l := range languages {
+		if l == lang.ZhHant {
+			l = "zh"
+		}
+		codes = append(codes, l)
 	}
+	if len(languages) > 0 && languages[0] == lang.ZhHant {
+		hint = "以下是台灣人說的話，用繁體中文寫下來。"
+	}
+	return codes, hint
+}
+
+// chinese reports whether Chinese characters in the text are Chinese to be written in Traditional ones, and not the
+// Japanese of someone likelier to speak that.
+func chinese(languages []string) bool {
+	zh, ja := slices.Index(languages, lang.ZhHant), slices.Index(languages, lang.Ja)
+	return zh >= 0 && (ja < 0 || zh < ja)
 }
 
 // wavFile wraps 24 kHz mono PCM16 in a WAV header.

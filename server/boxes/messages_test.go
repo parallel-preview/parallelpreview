@@ -268,7 +268,7 @@ func TestTranscriptionTokenAndTenantLanguageAgainstPostgres(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("exchange token: %d %s", w.Code, w.Body.String())
 	}
-	if got, err := h.signer.VerifyTranscriptionToken(out.Token, time.Now()); err != nil || got != tenant.TenantID {
+	if got, owner, err := h.signer.VerifyTranscriptionToken(out.Token, time.Now()); err != nil || got != tenant.TenantID || !owner {
 		t.Fatalf("the token should belong to this tenant: %v %v", got, err)
 	}
 	if lang, err := h.svc.TenantLanguage(ctx, tenant.TenantID); err != nil || lang != "" {

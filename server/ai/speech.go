@@ -18,8 +18,9 @@ const DefaultSpeechModel = "gpt-transcribe"
 const speechTimeout = 60 * time.Second
 
 // Transcribe turns one recording (a WAV file) into text with the OpenAI transcription API or a compatible server.
-// language is ISO 639-1 ("en", "zh"), "" to let the model tell; hint is text in the wording and script wanted.
-func (o *OpenAI) Transcribe(ctx context.Context, wav []byte, language, hint string) (string, error) {
+// languages are what may be spoken in it, likeliest first, as ISO 639-1 ("en", "zh"), none to let the model tell; hint is
+// text in the wording and script wanted.
+func (o *OpenAI) Transcribe(ctx context.Context, wav []byte, languages []string, hint string) (string, error) {
 	if o == nil || o.APIKey == "" {
 		return "", ErrNotConfigured
 	}
@@ -29,7 +30,16 @@ func (o *OpenAI) Transcribe(ctx context.Context, wav []byte, language, hint stri
 	}
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
-	for _, f := range [][2]string{{"model", model}, {"response_format", "json"}, {"language", language}, {"prompt", hint}} {
+	fields := [][2]string{{"model", model}, {"response_format", "json"}, {"prompt", hint}}
+	if strings.HasPrefix(model, DefaultSpeechModel) {
+		for _, l := range languages {
+			fields = append(fields, [2]string{"languages[]", l})
+		}
+	} else if len(languages) == 1 {
+		// Other models (Whisper) write everything in the one language they are given
+		fields = append(fields, [2]string{"language", languages[0]})
+	}
+	for _, f := range fields {
 		if f[1] != "" {
 			_ = form.WriteField(f[0], f[1])
 		}
