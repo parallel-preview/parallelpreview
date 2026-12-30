@@ -941,7 +941,7 @@ var errFreezeSkipped = errors.New("box was used or changed after the freeze was 
 
 // freezingTTL is the longest BeginFreeze holds its mark, for the cover shot and saving the folders, and again from CommitFreeze for hostd's snapshot (usually a dozen or so seconds);
 // if the control dies mid-freeze, calls resume after this.
-const freezingTTL = 5 * time.Minute
+var freezingTTL = 5 * time.Minute
 
 // freezeIdle is the reaper's idle freeze: only freeze when no call arrived after idleBefore (Store.BeginFreeze checks it on the same row),
 // otherwise a call arriving after the reaper read the list but before the freeze finished would be sent to a box mid-snapshot and get 409 "frozen while this call was running".
@@ -1010,6 +1010,10 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	if s.canSavePersist(ctx, b) {
 		saveRound = NewID()
 		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true, round: saveRound})
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// A failure, not a skip: after a few in a row the reaper waits before it stops the box's programs for another try (freezeFailed)
+		return fmt.Errorf("saving the folders of box %s did not finish within %s", b.ID, freezingTTL)
 	}
 	cancel()
 	ctx, cancel = context.WithTimeout(base, freezingTTL)

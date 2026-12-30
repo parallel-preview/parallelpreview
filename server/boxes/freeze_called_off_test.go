@@ -291,6 +291,27 @@ func TestStoppingABoxWhoseFreezeWasCalledOff(t *testing.T) {
 	}
 }
 
+// A folder that cannot be saved in time is a failed freeze: the box goes on with what the save had stopped, and the reaper backs off instead of stopping its programs again every round.
+func TestAFreezeWhoseSaveTakesTooLongIsAFailure(t *testing.T) {
+	was := freezingTTL
+	freezingTTL = time.Second
+	t.Cleanup(func() { freezingTTL = was })
+	s := startSavingBox(t, "tenant-calloff-slow", 5350, freezeIdleReason)
+	err := <-s.frozen
+	if err == nil || errors.Is(err, errFreezeSkipped) || !strings.Contains(err.Error(), "did not finish within 1s") {
+		t.Fatalf("the freeze fails: %v", err)
+	}
+	if n := s.hostCalls("freeze"); n != 0 {
+		t.Fatal("a box whose folders are not saved is not frozen")
+	}
+	if s.pb.last(&s.pb.resumes) == nil {
+		t.Fatal("what the save had stopped is started again")
+	}
+	if got, _ := s.h.store.Get(context.Background(), s.box.ID); got.Status != StatusReady || got.Freezing {
+		t.Fatalf("the box goes on: status=%s freezing=%v", got.Status, got.Freezing)
+	}
+}
+
 // The two ends of calling off, on the row: only while the folders are being saved, only once, and never after the machine is being paused; a freeze called off cannot go on.
 // If the control task that was freezing the box is gone, the box is free again within calledOffTTL instead of the whole hold.
 func TestCallOffAndCommitDecideOnTheSameRow(t *testing.T) {
