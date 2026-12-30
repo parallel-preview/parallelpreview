@@ -15,7 +15,11 @@ import (
 
 func TestRemoteEntry(t *testing.T) {
 	const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+	const codexRuntime = "openai-mcp/1.0.0 (Codex)"
 	openAI := []string{"openai/locale", "openai/userAgent"}
+	runtimeMeta := []string{"callId", "itemId", "openai/organization", "openai/request_id", "openai/session", "openai/subject", "openai/userLocation", "sessionId", "windowId"}
+	tracedMeta := append([]string{"traceparent", "tracestate"}, runtimeMeta...)
+	const chatGPTSession, codexThread = "6b000001-1c60-83ee-8969-0123456789ab", "01a1fe6b-2184-7a60-baad-c0e080b25791"
 	cases := []struct {
 		name string
 		in   remoteCaller
@@ -28,7 +32,12 @@ func TestRemoteEntry(t *testing.T) {
 		{"ChatGPT without a device", remoteCaller{UserAgent: "openai-mcp/1.0.0", MetaKeys: []string{"openai/locale"}}, "chatgpt-unknown"},
 		{"initialize with only a UA", remoteCaller{UserAgent: "openai-mcp/1.0.0"}, "chatgpt-unknown"},
 		{"Codex in the desktop app: _meta", remoteCaller{UserAgent: "openai-mcp/1.0.0", MetaKeys: []string{"_codex_apps", "openai/locale"}}, "codex"},
-		{"Codex in the desktop app: device", remoteCaller{HostAgent: "Codex Desktop/26.1111.21308", MetaKeys: openAI}, "codex"},
+		{"Codex through the plugin", remoteCaller{UserAgent: codexRuntime, MetaKeys: runtimeMeta, SessionID: codexThread}, "codex"},
+		{"Codex through the plugin, traced", remoteCaller{UserAgent: codexRuntime, MetaKeys: tracedMeta, SessionID: strings.ToUpper(codexThread)}, "codex"},
+		{"ChatGPT thinking, on the Codex runtime", remoteCaller{UserAgent: codexRuntime, MetaKeys: tracedMeta, SessionID: chatGPTSession}, "chatgpt-unknown"},
+		{"ChatGPT thinking, not traced", remoteCaller{UserAgent: codexRuntime, MetaKeys: runtimeMeta, SessionID: chatGPTSession}, "chatgpt-unknown"},
+		{"ChatGPT in the Codex app's browser", remoteCaller{UserAgent: "openai-mcp/1.0.0", HostAgent: "CodexBrowser Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0", MetaKeys: openAI}, "chatgpt-web"},
+		{"Codex runtime, initialize carries no conversation", remoteCaller{UserAgent: codexRuntime, Client: "openai-mcp (Codex)"}, "codex"},
 		{"Codex CLI direct", remoteCaller{UserAgent: "codex_cli_rs/0.169.0 (Mac OS 26.0; arm64)"}, "codex"},
 		{"Codex initialize", remoteCaller{Client: "codex-mcp-client"}, "codex"},
 		{"Claude web", remoteCaller{UserAgent: "Claude-User/1.0", Client: "claude-ai"}, "claude-web"},
@@ -70,7 +79,7 @@ func TestEntryLogLines(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		`[mcp-entry] initialize entry=chatgpt-unknown tenant=t1 client="openai-mcp" version="1.0.0" protocol="2025-06-18" ua="openai-mcp/1.0.0"`,
-		`[mcp-entry] call entry=chatgpt-ios tenant=t1 tool=sandbox_list conv=` + conv[len(conv)-8:] + ` ua="openai-mcp/1.0.0"`,
+		`[mcp-entry] call entry=chatgpt-ios tenant=t1 tool=sandbox_list conv=` + conv[len(conv)-8:] + ` session=- ua="openai-mcp/1.0.0"`,
 		`meta="openai/session,openai/subject,openai/userAgent"`,
 	} {
 		if !strings.Contains(out, want) {
@@ -87,6 +96,19 @@ func TestEntryLogLines(t *testing.T) {
 	rpcWithHeaders(t, srv, "test_key", call, map[string]string{"X-Psbx-Client": "claude-code/2.1.309"})
 	if strings.Contains(buf.String(), "[mcp-entry]") {
 		t.Fatalf("calls through the local adapter should not be logged:\n%s", buf.String())
+	}
+
+	// On the Codex runtime the log says which kind of conversation id came, without the id
+	for id, want := range map[string]string{
+		"6b000001-1c60-83ee-8969-0123456789ab": `entry=chatgpt-unknown tenant=t1 tool=sandbox_list conv=- session=other ua="openai-mcp/1.0.0 (Codex)"`,
+		"01a1fe6b-2184-7a60-baad-c0e080b25791": `entry=codex tenant=t1 tool=sandbox_list conv=- session=codex-thread ua="openai-mcp/1.0.0 (Codex)"`,
+	} {
+		buf.Reset()
+		rpcWithHeaders(t, srv, "test_key", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{},"_meta":{"openai/subject":"s","sessionId":"`+id+`"}}}`,
+			map[string]string{"User-Agent": "openai-mcp/1.0.0 (Codex)"})
+		if out := buf.String(); !strings.Contains(out, want) || strings.Contains(out, id) {
+			t.Fatalf("log should have %s and not the id:\n%s", want, out)
+		}
 	}
 }
 

@@ -35,6 +35,23 @@ func TestCodexPluginCardNamesCodexAndItsConversation(t *testing.T) {
 		t.Fatalf("Codex through the plugin gets feedback via the card: %v", got)
 	}
 
+	// ChatGPT's thinking modes run on the Codex runtime and name it in the User-Agent; the conversation is still ChatGPT's
+	for _, meta := range []map[string]any{
+		{"openai/session": "s", "sessionId": "6b000001-1c60-83ee-8969-0123456789ab", "windowId": "w", "traceparent": "t"},
+		{"openai/session": "s", "sessionId": "6b000001-1c60-83ee-8969-0123456789ab", "windowId": "w"},
+	} {
+		think, thinkReq := codexCall("openai-mcp/1.0.0 (Codex)", meta)
+		if got := s.feedbackClient(think, boxes.Principal{}, thinkReq); got != "chatgpt" {
+			t.Fatalf("ChatGPT thinking is chatgpt: %q", got)
+		}
+		if got := codexConversationOf(think, thinkReq); got != "" {
+			t.Fatalf("ChatGPT thinking is not a Codex conversation to open: %q", got)
+		}
+		if got := replyRouteOf(think, thinkReq); got != replyCard {
+			t.Fatalf("ChatGPT thinking gets feedback via the card: %v", got)
+		}
+	}
+
 	chat, chatReq := codexCall("openai-mcp/1.0.0", map[string]any{"openai/session": "s", "openai/userAgent": "ChatGPT/1.2026.314 (Android 16)"})
 	if got := s.feedbackClient(chat, boxes.Principal{}, chatReq); got != "chatgpt" {
 		t.Fatalf("ChatGPT stays chatgpt: %q", got)

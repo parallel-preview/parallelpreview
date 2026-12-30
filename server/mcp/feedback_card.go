@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -215,34 +214,24 @@ func chatGPTRequest(req mcp.CallToolRequest) bool {
 	return false
 }
 
-// feedbackClient is the AI this round's feedback returns to. Codex calling through the ChatGPT plugin also sends openai/-prefixed
-// fields, so Codex is checked first.
+// feedbackClient is the AI this round's feedback returns to: the entry point's, or the name the client authorized with.
 func (s *Server) feedbackClient(ctx context.Context, p boxes.Principal, req mcp.CallToolRequest) string {
-	if remoteEntry(callerOf(ctx, req)) == "codex" {
+	switch entry := remoteEntry(callerOf(ctx, req)); {
+	case entry == "codex":
 		return "codex"
-	}
-	if chatGPTRequest(req) {
+	case strings.HasPrefix(entry, "chatgpt-"):
 		return "chatgpt"
 	}
 	return boxes.CleanFeedbackClient(s.svc.OAuthClientName(ctx, p.KeyID))
 }
 
-// codexConversationKey is the conversation id in _meta when Codex calls tools through the ChatGPT plugin (codex_apps); it is that
-// Codex conversation's thread id.
-const codexConversationKey = "sessionId"
-
-var codexThreadID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
-// codexConversationOf is the Codex conversation (thread id) of this Codex handover; empty if not Codex, missing or malformed.
+// codexConversationOf is the Codex conversation (thread id) of this Codex handover; empty if not Codex or without a thread id.
 func codexConversationOf(ctx context.Context, req mcp.CallToolRequest) string {
-	if req.Params.Meta == nil || remoteEntry(callerOf(ctx, req)) != "codex" {
+	c := callerOf(ctx, req)
+	if remoteEntry(c) != "codex" || !codexThreadID.MatchString(c.SessionID) {
 		return ""
 	}
-	id, _ := req.Params.Meta.AdditionalFields[codexConversationKey].(string)
-	if !codexThreadID.MatchString(id) {
-		return ""
-	}
-	return strings.ToLower(id)
+	return strings.ToLower(c.SessionID)
 }
 
 // withFeedbackCard adds what the card needs to remote clients' handover and design results. Failing to issue the card does not

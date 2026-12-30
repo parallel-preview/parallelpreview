@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"log"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -37,23 +38,37 @@ type remoteCaller struct {
 	HostAgent string   // openai/userAgent from the tool call's _meta: the device the person is using
 	Client    string   // clientInfo.name reported by initialize
 	MetaKeys  []string // field names in the tool call's _meta (names only; values may be user identifiers)
+	SessionID string   // sessionId from the tool call's _meta: the conversation, as named by the Codex runtime (codexSessionKey)
 }
+
+// codexSessionKey is the conversation id the Codex runtime puts in every tool call's _meta. ChatGPT runs its thinking and
+// work modes on that runtime too, and then it is an id of ChatGPT's own.
+const codexSessionKey = "sessionId"
+
+// codexThreadID matches a Codex thread id. Codex guarantees UUIDv7 (openai/codex, protocol/src/thread_id.rs); the ids
+// ChatGPT sends are UUIDv8.
+var codexThreadID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // remoteEntry reduces the raw values to a short entry name. Unrecognized ones stay other:<name> rather than being
 // merged into another entry.
+// A call relayed by OpenAI that names Codex (openai-mcp/1.0.0 (Codex)) only says that the Codex runtime made it; whose
+// conversation it is shows in SessionID: a Codex thread id is Codex, any other id is ChatGPT. Without an id (initialize)
+// the two can't be told apart and it counts as Codex. The Codex runtime doesn't send the person's device, so ChatGPT on it
+// is chatgpt-unknown.
 func remoteEntry(c remoteCaller) string {
-	ua, host, client := strings.ToLower(c.UserAgent), strings.ToLower(c.HostAgent), strings.ToLower(c.Client)
-	var openAI, codexMeta bool
+	ua, client := strings.ToLower(c.UserAgent), strings.ToLower(c.Client)
+	openAI := strings.HasPrefix(ua, "openai-mcp") || strings.Contains(client, "openai") || strings.Contains(client, "chatgpt")
+	codex := strings.Contains(ua, "codex") || strings.Contains(client, "codex")
 	for _, key := range c.MetaKeys {
 		k := strings.ToLower(key)
 		openAI = openAI || strings.HasPrefix(k, "openai/")
-		codexMeta = codexMeta || strings.HasPrefix(k, "_codex") || strings.HasPrefix(k, "x-codex") || strings.HasPrefix(k, "codex/")
+		codex = codex || strings.HasPrefix(k, "_codex") || strings.HasPrefix(k, "x-codex") || strings.HasPrefix(k, "codex/")
 	}
 	switch {
-	case strings.Contains(host, "codex") || codexMeta || strings.Contains(ua, "codex") || strings.Contains(client, "codex"):
+	case codex && (!openAI || c.SessionID == "" || codexThreadID.MatchString(c.SessionID)):
 		return "codex"
-	case openAI || strings.HasPrefix(ua, "openai-mcp") || strings.Contains(client, "openai") || strings.Contains(client, "chatgpt"):
-		return chatGPTEntry(host)
+	case openAI:
+		return chatGPTEntry(strings.ToLower(c.HostAgent))
 	case strings.Contains(client, "claude") || strings.Contains(ua, "claude"):
 		return "claude-web"
 	}
@@ -101,6 +116,17 @@ func entryName(name string) string {
 	return strings.TrimRight(b.String(), "-")
 }
 
+// entrySession is SessionID in the log: which kind of id it is, since the id itself identifies a conversation.
+func entrySession(id string) string {
+	switch {
+	case id == "":
+		return "-"
+	case codexThreadID.MatchString(id):
+		return "codex-thread"
+	}
+	return "other"
+}
+
 // entryValue makes a raw value safe to log: control characters removed, length capped.
 func entryValue(raw string) string {
 	clean := strings.Map(func(r rune) rune {
@@ -121,8 +147,12 @@ func callerOf(ctx context.Context, req mcp.CallToolRequest) remoteCaller {
 	if req.Params.Meta != nil {
 		for key, value := range req.Params.Meta.AdditionalFields {
 			c.MetaKeys = append(c.MetaKeys, entryValue(key))
-			if s, ok := value.(string); ok && key == "openai/userAgent" {
+			s, _ := value.(string)
+			switch key {
+			case "openai/userAgent":
 				c.HostAgent = s
+			case codexSessionKey:
+				c.SessionID = s
 			}
 		}
 		sort.Strings(c.MetaKeys)
@@ -181,8 +211,8 @@ func entryHooks() *server.Hooks {
 			return
 		}
 		c := callerOf(ctx, *req)
-		log.Printf("[mcp-entry] call entry=%s tenant=%s tool=%s conv=%s ua=%q host_ua=%q meta=%q", remoteEntry(c), entryTenant(ctx),
-			entryName(req.Params.Name), entryConversation(*req), entryValue(c.UserAgent), entryValue(c.HostAgent), strings.Join(c.MetaKeys, ","))
+		log.Printf("[mcp-entry] call entry=%s tenant=%s tool=%s conv=%s session=%s ua=%q host_ua=%q meta=%q", remoteEntry(c), entryTenant(ctx),
+			entryName(req.Params.Name), entryConversation(*req), entrySession(c.SessionID), entryValue(c.UserAgent), entryValue(c.HostAgent), strings.Join(c.MetaKeys, ","))
 	})
 	return hooks
 }
