@@ -162,7 +162,7 @@
   var view = { phase: 'loading' };
   var timer = 0, busy = false, failures = 0, stopped = false;
   var instance = randomId();
-  var autoSent = {};      // report ids this card has already sent automatically (hosts without ChatGPT's follow-up get one automatic send per report)
+  var autoSent = {};      // report ids this card has already sent automatically (hosts other than ChatGPT get one automatic send per report)
 
   // If there is a COPY for the locale's primary subtag (vi-VN -> vi), use it; all Chinese gets Traditional Chinese, and anything
   // unrecognized gets English (same as Normalize in server/lang).
@@ -178,7 +178,7 @@
     return out;
   }
 
-  // ---- Host (MCP Apps postMessage bridge; ChatGPT also has window.openai) ----
+  // ---- Host (MCP Apps postMessage bridge; ChatGPT also has window.openai, read for its locale, theme and links) ----
   var rpcSeq = 0, rpcWaiting = {};
   function post(message) { window.parent.postMessage(message, '*'); }
   function rpc(method, params, timeoutMs) {
@@ -229,21 +229,16 @@
     poll();
   }
 
-  // followUp: the host's interface for a program to continue the conversation (ChatGPT's window.openai.sendFollowUpMessage). Other
-  // hosts use MCP Apps' ui/message,
-  // and Claude requires messages to be sent on a person's action, never resent by the program: this card sends each report
-  // automatically only once; after that it leaves a button for the person to press.
-  function followUp() {
-    var o = window.openai;
-    return !!(o && typeof o.sendFollowUpMessage === 'function');
-  }
+  // mayAutoSend: ChatGPT (the host with window.openai) lets a card send again by itself. Claude requires messages to be sent on a
+  // person's action, never resent by the program, so on every other host this card sends each report automatically only once; after
+  // that it leaves a button for the person to press.
   function mayAutoSend(reports) {
-    if (followUp()) return true;
+    if (window.openai) return true;
     return (reports || []).some(function (id) { return !autoSent[id]; });
   }
+  // deliver posts the sentence with MCP Apps' ui/message on every host. ChatGPT's own window.openai.sendFollowUpMessage is not an
+  // alternative: in its Android app (1.2026.349) that call resolves, yet no message appears and the AI never starts.
   function deliver(text) {
-    var o = window.openai;
-    if (followUp()) return Promise.resolve(o.sendFollowUpMessage({ prompt: text, scrollToBottom: true }));
     return rpc('ui/message', { role: 'user', content: [{ type: 'text', text: text }] }, 15000).then(function (r) {
       if (r && r.isError) throw new Error('the host refused the message');
     });

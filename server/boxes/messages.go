@@ -130,7 +130,8 @@ func (s *Store) listMessages(ctx context.Context, where string, args []any, limi
 // report files and inline images have been prepared. It is not an acknowledgement from the AI.
 // A report ID explicitly replays that durable report, without changing the box's holder or
 // consuming other messages. Automatic pending delivery still belongs only to the holder.
-// An empty boxID means a report on a design (designs are not tied to boxes): pending ones belong to the conversation that drew that version (design_versions.agent_id), not the box holder.
+// An empty boxID means the call names no box: pending reports belong to the conversation that handed that version over (design_versions.agent_id
+// for a design, reviews.agent_id for a version in a box, as long as no other conversation has taken the box since), and a report ID is one on a design.
 func (s *Store) deliverMessages(ctx context.Context, tenantID, boxID, agentID, reportID string, reviewDelivery bool, prepare func([]BoxMessage) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -158,12 +159,14 @@ func (s *Store) deliverMessages(ctx context.Context, tenantID, boxID, agentID, r
 			ORDER BY at, id FOR UPDATE`, tenantID, boxID, agentID, reportID)
 	} else {
 		rows, err = tx.QueryContext(ctx, `SELECT m.id, m.at, m.sender, m.text, m.images, m.report, m.delivered_at FROM box_messages m
-			WHERE m.tenant_id=$1 AND m.design_id IS NOT NULL AND m.sender='human'
-			  AND (($3<>'' AND m.report_id=$3) OR ($3='' AND $2<>'' AND m.delivered_at IS NULL
-			    AND EXISTS (SELECT 1 FROM design_versions v WHERE v.tenant_id=$1 AND v.id=m.report->>'reviewId' AND v.agent_id=$2)
+			WHERE m.tenant_id=$1 AND m.sender='human'
+			  AND (($3<>'' AND m.design_id IS NOT NULL AND m.report_id=$3) OR ($3='' AND $2<>'' AND m.delivered_at IS NULL
+			    AND (EXISTS (SELECT 1 FROM design_versions v WHERE v.tenant_id=$1 AND v.id=m.report->>'reviewId' AND v.agent_id=$2)
+			      OR EXISTS (SELECT 1 FROM reviews r JOIN boxes x ON x.id=r.box_id AND x.tenant_id=r.tenant_id
+			        WHERE r.tenant_id=$1 AND r.box_id=m.box_id AND r.id=m.report->>'reviewId' AND r.agent_id=$2 AND COALESCE(x.agent_id,'') IN ('', $2)))
 			    AND NOT EXISTS (SELECT 1 FROM feedback_dispatches d WHERE d.message_id=m.id)
 			    AND NOT EXISTS (SELECT 1 FROM feedback_review_bindings b WHERE b.tenant_id=$1
-			      AND b.box_id IS NULL AND b.review_id=m.report->>'reviewId')))
+			      AND b.box_id IS NOT DISTINCT FROM m.box_id AND b.review_id=m.report->>'reviewId')))
 			ORDER BY m.at, m.id FOR UPDATE`, tenantID, agentID, reportID)
 	}
 	if err != nil {
@@ -394,10 +397,10 @@ func (s *Service) HasBoxReport(ctx context.Context, b *Box, reportID string) boo
 	return exists
 }
 
-// DeliverPendingDesignFeedback hands over undelivered reports on designs drawn by this conversation (those no hook claims):
-// designs are not tied to boxes, so reports belong to the conversation that drew that version, which sees them on its next tool call (drawing the next version, using a box, checking status).
+// DeliverPendingConversationFeedback hands over undelivered reports on what this conversation handed over (those no hook claims), designs it drew and
+// versions it put up for review alike, on whatever tool it calls next, whether or not that call names a box.
 // The conversation is identified by ConversationIDFrom (remote clients use the conversation id their host provides); calls with no identifiable conversation get none.
-func (s *Service) DeliverPendingDesignFeedback(ctx context.Context, tenantID string, prepare func([]BoxMessage) error) error {
+func (s *Service) DeliverPendingConversationFeedback(ctx context.Context, tenantID string, prepare func([]BoxMessage) error) error {
 	conversationID := ConversationIDFrom(ctx)
 	if conversationID == "" {
 		return nil
@@ -407,7 +410,7 @@ func (s *Service) DeliverPendingDesignFeedback(ctx context.Context, tenantID str
 
 // DeliverPendingBoxDesignFeedback: when a remote client that sends no agent id (ChatGPT, ...) uses this box, reports on designs linked to the box are handed over with it.
 // When the host sends no conversation id, or the version was drawn before conversation ids were recorded, the only thing known is that the conversation using this box is the one doing the work;
-// without this, draft reports from such clients never reach the conversation even though it keeps using the box. Calls with an agent id use DeliverPendingDesignFeedback to find the conversation that drew it.
+// without this, draft reports from such clients never reach the conversation even though it keeps using the box. Calls with an agent id use DeliverPendingConversationFeedback to find the conversation that drew it.
 func (s *Service) DeliverPendingBoxDesignFeedback(ctx context.Context, b *Box, prepare func([]BoxMessage) error) error {
 	if AgentIDFrom(ctx) != "" {
 		return nil

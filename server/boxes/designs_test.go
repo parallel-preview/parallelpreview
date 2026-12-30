@@ -382,7 +382,7 @@ func TestDesignFeedbackWithoutConsumerGoesToTheDrawingConversationAgainstPostgre
 	taken := func(ctx context.Context) []string {
 		t.Helper()
 		var got []string
-		if err := h.svc.DeliverPendingDesignFeedback(ctx, tenant.TenantID, func(msgs []BoxMessage) error {
+		if err := h.svc.DeliverPendingConversationFeedback(ctx, tenant.TenantID, func(msgs []BoxMessage) error {
 			for _, m := range msgs {
 				got = append(got, m.Report.ID)
 			}
@@ -463,7 +463,7 @@ func TestDesignMessagesListTheDesignsReportsAgainstPostgres(t *testing.T) {
 		msgs[1].Report.ID != "report-v1" || msgs[1].Report.ReviewID != v1.ID || msgs[0].Sender != SenderHuman || msgs[0].DeliveredAt != nil {
 		t.Fatalf("design messages: %d %+v", code, msgs)
 	}
-	if err := h.svc.DeliverPendingDesignFeedback(ctx, tenant.TenantID, func([]BoxMessage) error { return nil }); err != nil {
+	if err := h.svc.DeliverPendingConversationFeedback(ctx, tenant.TenantID, func([]BoxMessage) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, msgs = list(key); len(msgs) != 2 || msgs[0].DeliveredAt == nil || msgs[1].DeliveredAt == nil {
@@ -587,7 +587,7 @@ func TestRemoteClientDesignFeedbackAgainstPostgres(t *testing.T) {
 	taken := func(ctx context.Context) []string {
 		t.Helper()
 		var got []string
-		if err := h.svc.DeliverPendingDesignFeedback(ctx, tenant.TenantID, collect(&got)); err != nil {
+		if err := h.svc.DeliverPendingConversationFeedback(ctx, tenant.TenantID, collect(&got)); err != nil {
 			t.Fatal(err)
 		}
 		return got

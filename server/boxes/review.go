@@ -190,7 +190,7 @@ func (s *Service) RequestReview(ctx context.Context, b *Box, what string, entry 
 	}
 	s.recordNow(ctx, b, eventFields{Kind: EventReview, Summary: what})
 	shotKey, shotPNG := s.keepReviewShot(ctx, b, entry.Open, webURL)
-	r := &Review{ID: NewID(), BoxID: b.ID, TenantID: b.TenantID, AgentID: AgentIDFrom(ctx), What: what, Screen: entry.Open == ReviewOpenBox, URL: webURL, ShotKey: shotKey}
+	r := &Review{ID: NewID(), BoxID: b.ID, TenantID: b.TenantID, AgentID: ConversationIDFrom(ctx), What: what, Screen: entry.Open == ReviewOpenBox, URL: webURL, ShotKey: shotKey}
 	old, err := s.store.InsertReview(ctx, r)
 	if err != nil {
 		if r.ShotKey != "" {

@@ -264,23 +264,28 @@ type feedbackCardQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// feedbackCardRows reads this round's reports; with lock, it locks the rows not yet delivered to the AI (the same lock as tool delivery).
+// feedbackCardRows reads this round's reports; with lock, only the ones not yet delivered to the AI, holding their rows (the same lock
+// as tool delivery). It locks first and reads after: when another card claimed them while this one waited for the lock, only a
+// statement that starts after that sees the claim.
 func feedbackCardRows(ctx context.Context, q feedbackCardQuerier, c FeedbackCardClaims, lock bool) ([]feedbackCardRow, error) {
 	target, id := "m.box_id", c.BoxID
 	if c.DesignID != "" {
 		target, id = "m.design_id", c.DesignID
 	}
-	query := `SELECT m.id, m.report_id, m.report->>'passed' IS NOT NULL, m.at, m.delivered_at,
+	from := ` WHERE m.tenant_id = $1 AND ` + target + ` = $2 AND m.sender = 'human' AND m.report_id IS NOT NULL AND m.report->>'reviewId' = $3`
+	args := []any{c.TenantID, id, c.ReviewID}
+	if lock {
+		held, err := lockedMessages(ctx, q, `SELECT m.id FROM box_messages m`+from+` AND m.delivered_at IS NULL ORDER BY m.at, m.id FOR UPDATE`, args...)
+		if err != nil {
+			return nil, err
+		}
+		from += ` AND m.id = ANY($4)`
+		args = append(args, pq.Array(held))
+	}
+	rows, err := q.QueryContext(ctx, `SELECT m.id, m.report_id, m.report->>'passed' IS NOT NULL, m.at, m.delivered_at,
 			EXISTS (SELECT 1 FROM feedback_dispatches d WHERE d.message_id = m.id),
 			s.instance, s.attempts, s.lease_until, s.sent_at, s.failed_at
-		FROM box_messages m LEFT JOIN feedback_card_sends s ON s.message_id = m.id
-		WHERE m.tenant_id = $1 AND ` + target + ` = $2 AND m.sender = 'human' AND m.report_id IS NOT NULL AND m.report->>'reviewId' = $3`
-	if lock {
-		query += ` AND m.delivered_at IS NULL ORDER BY m.at, m.id FOR UPDATE OF m`
-	} else {
-		query += ` ORDER BY m.at, m.id`
-	}
-	rows, err := q.QueryContext(ctx, query, c.TenantID, id, c.ReviewID)
+		FROM box_messages m LEFT JOIN feedback_card_sends s ON s.message_id = m.id`+from+` ORDER BY m.at, m.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +299,24 @@ func feedbackCardRows(ctx context.Context, q feedbackCardQuerier, c FeedbackCard
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// lockedMessages runs a SELECT id ... FOR UPDATE and returns the ids it now holds.
+func lockedMessages(ctx context.Context, q feedbackCardQuerier, query string, args ...any) ([]int64, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // waiting reports whether the report is still waiting for the AI: delivered by a tool or a hook means it is not.

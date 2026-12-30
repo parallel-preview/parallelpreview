@@ -73,7 +73,7 @@ func (s *Server) drawDraft(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 			payload["next"] = payload["next"].(string) + " Over this connection their feedback reaches you as fromHuman on your next tool call, not by itself." + plainConnectionSetup
 		}
 	}
-	res := s.withMessages(ctx, b, payload)
+	res := jsonResult(payload)
 	res.Content = append(res.Content, designContents(rendered)...)
 	return res, nil
 }

@@ -143,18 +143,18 @@ func TestMCPReportReplayAndFailedPreparationAgainstPostgres(t *testing.T) {
 	insertReport(t, pool, b, "report-1", "")
 	ctx := boxes.WithAgentID(context.Background(), "holder")
 	artifacts.fail = true
-	res := s.withMessages(ctx, b, map[string]any{"ok": true})
-	if !strings.Contains(string(mustJSON(t, res)), "humanDeliveryError") {
-		t.Fatalf("missing attachment must be visible, not silently skipped: %+v", res)
+	got := s.pendingFeedback(ctx, b.TenantID, b.ID)
+	if !strings.Contains(string(mustJSON(t, got)), "humanDeliveryError") {
+		t.Fatalf("missing attachment must be visible, not silently skipped: %+v", got)
 	}
 	msgs, err := s.svc.Store().ListBoxMessages(ctx, b.ID, 10)
 	if err != nil || len(msgs) != 1 || msgs[0].DeliveredAt != nil {
 		t.Fatalf("failed preparation must keep the report pending: %+v %v", msgs, err)
 	}
 	artifacts.fail = false
-	res = s.withMessages(ctx, b, map[string]any{"ok": true})
-	if len(res.Content) != 2 || !strings.Contains(string(mustJSON(t, res)), "startMs") {
-		t.Fatalf("pending report must carry the inline frame and timed transcript: %+v", res)
+	got = s.pendingFeedback(ctx, b.TenantID, b.ID)
+	if len(got) != 2 || !strings.Contains(string(mustJSON(t, got)), "startMs") {
+		t.Fatalf("pending report must carry the inline frame and timed transcript: %+v", got)
 	}
 	srv := httptest.NewServer(s)
 	defer srv.Close()

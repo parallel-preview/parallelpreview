@@ -723,7 +723,7 @@ func (s *Server) registerTools(m *server.MCPServer) {
 				return
 			}
 		}
-		m.AddTool(t, keepAlive(t.Name, s.withCredits(s.withExpiryWarning(withUse(t.Name, h)))))
+		m.AddTool(t, keepAlive(t.Name, s.withCredits(s.withExpiryWarning(s.withPendingFeedback(withUse(t.Name, h))))))
 	}
 	add(tool("sandbox_start", startDescription(s.svc.IdlePolicy()), strings.Replace(schemaStart, "{{fixedIPDescribe}}", boxes.FixedIPWording.Describe, 1), false), s.start)
 	add(tool("sandbox_exec", "Run a bash command where this piece of work's version is built and checked. Foreground returns stdout, stderr (the last 16 KB of each; when truncated, outputUrl has it all), exitCode and an execId; background returns a bgId and a log path. pkill -f and pgrep -f match any other job whose command line holds the pattern; sandbox_procs stops one background job by its bgId. Secret and setting values come back as ****. A foreground command's screen changes are recorded, with a screenshot at the end, and shown to the person beside that step (the recording for 7 days, the screenshot for 30); browser and app tests run headed on the display (DISPLAY=:99 is set) show up in that recording. "+boxRuntimeFacts, schemaExec, false), s.exec)
@@ -1436,7 +1436,7 @@ func (s *Server) say(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 	if err := s.svc.Say(ctx, b, args.Text); err != nil {
 		return toolError(err), nil
 	}
-	return s.withMessages(ctx, b, map[string]any{"ok": true}), nil
+	return jsonResult(map[string]any{"ok": true}), nil
 }
 
 func (s *Server) feedback(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1467,72 +1467,6 @@ func (s *Server) feedback(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		return toolError(err), nil
 	}
 	return jsonResult(map[string]any{"ok": true, "feedbackId": id}), nil
-}
-
-// withMessages includes what the person left for this agent in the tool response, so the agent sees it on its next call
-// without polling. Box messages go only to the conversation holding the box (DeliverPendingForAgent); another conversation
-// checking status doesn't take them. Reports on designs (designs aren't tied to a box) go to the conversation that drew that
-// version (DeliverPendingDesignFeedback), even when b is nil (design tools pass no box). Remote clients can't tell which
-// conversation drew which versions, so feedback is also delivered when a box linked to that design is used
-// (DeliverPendingBoxDesignFeedback). Images follow the JSON in message order, and each message's text says how many it carries.
-func (s *Server) withMessages(ctx context.Context, b *boxes.Box, payload map[string]any) *mcp.CallToolResult {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var lines []string
-	var images []mcp.Content
-	collect := func(msgs []boxes.BoxMessage) ([]string, []mcp.Content, error) { return s.messageContents(ctx, msgs) }
-	tenantID := ""
-	if b != nil {
-		tenantID = b.TenantID
-		var boxLines []string
-		var boxImages []mcp.Content
-		if err := s.svc.DeliverPendingForAgent(ctx, b, func(msgs []boxes.BoxMessage) error {
-			var err error
-			boxLines, boxImages, err = collect(msgs)
-			return err
-		}); err != nil {
-			log.Printf("[mcp] prepare pending feedback for %s: %v", b.ID, err)
-			detachFromHuman(payload)
-			payload["humanDeliveryError"] = "Human feedback remains pending because its full tool result could not be prepared: " + err.Error()
-			return jsonResult(payload)
-		}
-		lines, images = append(lines, boxLines...), append(images, boxImages...)
-		var designLines []string
-		var designImages []mcp.Content
-		if err := s.svc.DeliverPendingBoxDesignFeedback(ctx, b, func(msgs []boxes.BoxMessage) error {
-			var err error
-			designLines, designImages, err = collect(msgs)
-			return err
-		}); err != nil {
-			log.Printf("[mcp] prepare pending design feedback of box %s: %v", b.ID, err)
-			payload["humanDeliveryError"] = "Feedback on your designs remains pending because its full tool result could not be prepared: " + err.Error()
-		} else {
-			lines, images = append(lines, designLines...), append(images, designImages...)
-		}
-	} else if p, err := principalOf(ctx); err == nil {
-		tenantID = p.TenantID
-	}
-	if tenantID != "" {
-		var designLines []string
-		var designImages []mcp.Content
-		if err := s.svc.DeliverPendingDesignFeedback(ctx, tenantID, func(msgs []boxes.BoxMessage) error {
-			var err error
-			designLines, designImages, err = collect(msgs)
-			return err
-		}); err != nil {
-			// The box messages are already delivered (the transaction above recorded it), so keep them; design reports wait for the next call.
-			log.Printf("[mcp] prepare pending design feedback for %s: %v", tenantID, err)
-			payload["humanDeliveryError"] = "Feedback on your designs remains pending because its full tool result could not be prepared: " + err.Error()
-		} else {
-			lines, images = append(lines, designLines...), append(images, designImages...)
-		}
-	}
-	if len(lines) > 0 {
-		attachFromHuman(payload, lines)
-	}
-	res := jsonResult(payload)
-	res.Content = append(res.Content, images...)
-	return res
 }
 
 func (s *Server) prepareMessages(ctx context.Context, msgs []boxes.BoxMessage, payload map[string]any) (*mcp.CallToolResult, error) {
@@ -1763,7 +1697,7 @@ func (s *Server) exec(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		return toolError(err), nil
 	}
 	if res.StillRunning {
-		return s.withMessages(ctx, b, execStillRunning(res.ExecID, args.Note, time.Since(started))), nil
+		return jsonResult(execStillRunning(res.ExecID, args.Note, time.Since(started))), nil
 	}
 	out := execPayload(res)
 	// Return the note as is, so finding what a step did in a long conversation doesn't require matching raw commands.
@@ -1789,7 +1723,7 @@ func (s *Server) exec(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		}
 		out["outputNote"] = fmt.Sprintf("stdout and stderr each hold only their last %d bytes: the beginning was cut. %s.", kept, where)
 	}
-	return s.withMessages(ctx, b, out), nil
+	return jsonResult(out), nil
 }
 
 // maxCmdBytes: commands longer than this are almost always a whole file stuffed into a heredoc, which should go through sandbox_sync.
@@ -2037,7 +1971,7 @@ func (s *Server) scene(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	if err != nil {
 		return toolError(err), nil
 	}
-	return s.withMessages(ctx, b, map[string]any{"result": res.Result, "pagesOpen": res.Pages}), nil
+	return jsonResult(map[string]any{"result": res.Result, "pagesOpen": res.Pages}), nil
 }
 
 func (s *Server) wire(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -2407,7 +2341,7 @@ func (s *Server) status(ctx context.Context, req mcp.CallToolRequest) (*mcp.Call
 	if len(args.Fields) > 0 {
 		pickFields(out, args.Fields)
 	}
-	return s.withMessages(ctx, b, out), nil
+	return jsonResult(out), nil
 }
 
 // pickFields makes sandbox_status return only the requested top-level fields (checking three other boxes otherwise eats a lot of

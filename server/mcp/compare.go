@@ -155,7 +155,7 @@ func (s *Server) execBaseline(ctx context.Context, b *boxes.Box, run baselineRun
 		out := execPayload(res)
 		out["note"] = run.note
 		out["error"] = "the comparison did not finish (timed out or was stopped); both outputs so far are in /work/.sbx/logs/compare-" + id + "-mine.log and -baseline.log"
-		return s.withMessages(ctx, b, out), nil
+		return jsonResult(out), nil
 	}
 	logs := ".sbx/logs/compare-" + id
 	out := map[string]any{
@@ -176,7 +176,7 @@ func (s *Server) execBaseline(ctx context.Context, b *boxes.Box, run baselineRun
 		summary += " The lists are cut; the complete ones are in " + logs + "-mine.fail and -baseline.fail."
 	}
 	out["summary"] = summary
-	return s.withMessages(ctx, b, out), nil
+	return jsonResult(out), nil
 }
 
 func nonNil(v []string) []string {

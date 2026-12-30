@@ -2875,7 +2875,7 @@ type StatusView struct {
 	Agent *AgentView `json:"agent,omitempty"`
 
 	// Running is what the box is running now. Notes people leave in the app are not here: REST (app wake, box view) does not fetch them,
-	// and MCP's sandbox_status gives them via withMessages only to the agent holding the box.
+	// and MCP's sandbox_status gives them (mcp/feedback_pending.go) only to the agent holding the box.
 	Running         *ActivityReport `json:"running,omitempty"`
 	ID              string          `json:"id"`
 	Status          string          `json:"status"`

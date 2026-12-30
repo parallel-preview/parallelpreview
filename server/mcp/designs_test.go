@@ -277,10 +277,10 @@ func TestMCPDesignWithoutBoxAndFeedbackByReportIDAgainstPostgres(t *testing.T) {
 	}
 	v2 := call("report-key", "designer", "sandbox_draft", draw)
 	p2 := payload(v2)
-	if p2["version"] != float64(2) || p2["designId"] != designID || !strings.Contains(string(mustJSON(t, p2["fromHuman"])), "把設計服務拆兩塊") {
+	if p2["version"] != float64(2) || p2["designId"] != designID || !strings.Contains(string(mustJSON(t, v2)), "fromHuman") || !strings.Contains(string(mustJSON(t, v2)), "把設計服務拆兩塊") {
 		t.Fatalf("v2 carries the pending feedback to the drawing conversation: %v", v2)
 	}
-	if v3 := payload(call("report-key", "designer", "sandbox_draft", draw)); v3["fromHuman"] != nil {
+	if v3 := call("report-key", "designer", "sandbox_draft", draw); strings.Contains(string(mustJSON(t, v3)), "fromHuman") {
 		t.Fatalf("feedback is handed over once: %v", v3)
 	}
 	for _, args := range []string{`{"reportId":"design-report-1"}`, `{"id":"reportbox01","reportId":"design-report-1"}`} {

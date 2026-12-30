@@ -62,7 +62,7 @@ func TestFeedbackCardResource(t *testing.T) {
 		t.Fatalf("resources/read: %v", reply)
 	}
 	item := contents[0].(map[string]any)
-	if item["mimeType"] != "text/html;profile=mcp-app" || !strings.Contains(item["text"].(string), "ui/message") || !strings.Contains(item["text"].(string), "sendFollowUpMessage") {
+	if item["mimeType"] != "text/html;profile=mcp-app" || !strings.Contains(item["text"].(string), "rpc('ui/message'") || strings.Contains(item["text"].(string), "sendFollowUpMessage(") {
 		t.Fatalf("card content: %v", item["mimeType"])
 	}
 	meta := item["_meta"].(map[string]any)
