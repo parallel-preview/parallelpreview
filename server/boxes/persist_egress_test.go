@@ -367,6 +367,8 @@ type persistBoxd struct {
 	manifest map[string]string // folder → its current manifest in the box
 	saves    []map[string]string
 	restores []map[string]string
+	resumes  []map[string]string
+	ended    string // what persistResumeScript answers with: the programs the save had stopped
 }
 
 func (p *persistBoxd) install(h *harness) {
@@ -387,6 +389,10 @@ func (p *persistBoxd) install(h *harness) {
 				return &ExecResult{Stdout: fmt.Sprintf(`{"unchanged":true,"manifest":%q}`, m) + "\n"}
 			}
 			return &ExecResult{Stdout: fmt.Sprintf(`{"sha256":"sha-%s","bytes":1234,"manifest":%q}`, m, m) + "\n"}
+		}
+		if req.Cmd == persistResumeScript {
+			p.resumes = append(p.resumes, req.Env)
+			return &ExecResult{Stdout: `{"ended":[` + p.ended + "]}\n"}
 		}
 		if strings.Contains(req.Cmd, `rm -rf "/persist/$PSBX_PERSIST_NAME"`) {
 			return &ExecResult{Stdout: "{}\n"}

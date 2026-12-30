@@ -423,6 +423,7 @@ func (m *MicroVM) Thaw(ctx context.Context, b *Box) (PlacementRow, error) {
 			brokenInPlace = err
 		}
 		if b.ParkedURI == "" {
+			m.markMoving(ctx, b)
 			uri, err := m.exportAndWait(ctx, h, b)
 			if errors.Is(err, placement.ErrNotParked) {
 				// The box is actually already running on the original host (a slot just freed up and the previous thaw's
@@ -465,6 +466,13 @@ func (m *MicroVM) Thaw(ctx context.Context, b *Box) (PlacementRow, error) {
 	return row, nil
 }
 
+// markMoving lets whoever is waiting for this thaw know that the box is being copied to another host.
+func (m *MicroVM) markMoving(ctx context.Context, b *Box) {
+	if err := m.store.MarkThawMoving(ctx, b.ID); err != nil {
+		log.Printf("[boxes] box %s: record that it is moving to another host: %v", b.ID, err)
+	}
+}
+
 // thawElsewhere imports from S3 onto another host and resumes there: it picks ready hosts that fit, whose hostd supports import,
 // of the same instance family and with enough disk, fullest first. If an import fails on a host (hostd 5xx, e.g. disk full; a
 // failed vmctl import cleans up its copy), the next host is tried; the last error is returned only if all fail.
@@ -496,6 +504,7 @@ func (m *MicroVM) thawElsewhere(ctx context.Context, b *Box, from *Host) (Placem
 			continue
 		}
 		evict := m.evictFor(ctx, h.HostID, h.FreeSlots(), b.Size.OrOne(), h.Warm, "made room to move box "+b.ID)
+		m.markMoving(ctx, b)
 		p, err := m.client.Thaw(ctx, m.Target(h.Host), b.ID, src, evict)
 		if err == nil {
 			log.Printf("[boxes] box %s moved to host %s slot %d", b.ID, h.HostID, p.Slot)

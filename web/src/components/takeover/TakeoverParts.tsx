@@ -16,6 +16,9 @@ const PasteIcon: (typeof iconRegistry)['clipboard'] = iconRegistry['clipboard'] 
 const PHASE_LABEL_KEYS: Record<ConnectPhase, string> = {
   dialing: 'takeoverPhaseDialing',
   waking: 'takeoverPhaseWaking',
+  freezing: 'boxFreezing',
+  moving: 'boxMoving',
+  restoring: 'boxRestoringArchived',
   phone: 'boxWakingPhoneIos',
   encoding: 'takeoverPhaseEncoding',
 };

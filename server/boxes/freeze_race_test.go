@@ -26,7 +26,7 @@ func (h *harness) execCount() int {
 	return len(h.boxd.execs)
 }
 
-// A call arriving while the reaper is already freezing the box (claimed, not frozen yet) is not sent to boxd: it waits
+// A call arriving while the box's memory is already being saved (claimed, past CommitFreeze, not frozen yet) is not sent to boxd: it waits
 // for the freeze to finish, thaws the box, then runs and returns a normal result, not 409.
 func TestCallDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 	h := newHarness(t)
@@ -38,8 +38,8 @@ func TestCallDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The reaper's half: claim and start freezing (snapshot not saved yet).
-	ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, time.Minute)
+	// The reaper's half: claimed, its machine being saved (not done yet).
+	ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, time.Minute, false)
 	if err != nil || !ok {
 		t.Fatalf("begin freeze: %v %v", ok, err)
 	}
@@ -195,7 +195,7 @@ func TestAsleepIsFrozenOrBeingFrozen(t *testing.T) {
 	}
 }
 
-// A person opens the box (app, review link, its URL in a browser) while the reaper is already freezing it (claimed, not
+// A person opens the box (app, review link, its URL in a browser) while its memory is already being saved (claimed, past CommitFreeze, not
 // frozen yet): the box counts as frozen, the edge serves the wake page and wake progress says it is still waiting for
 // the box. The wake waits for the freeze to finish, then thaws and records one use, rather than reporting the box awake
 // and opening the page into a box that is saving its snapshot.
@@ -212,7 +212,7 @@ func TestPersonOpeningDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 	if _, err := h.pool.Exec(`UPDATE boxes SET last_used_at = now() - interval '3 hours' WHERE id = $1`, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, time.Minute)
+	ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, time.Minute, false)
 	if err != nil || !ok {
 		t.Fatalf("begin freeze: %v %v", ok, err)
 	}
@@ -223,8 +223,8 @@ func TestPersonOpeningDuringIdleFreezeWaitsThenThaws(t *testing.T) {
 	if got, err := h.store.EdgeTarget(ctx, b.ID); err != nil || got.Status != StatusFrozen {
 		t.Fatalf("the edge must see a box being frozen as frozen: %+v %v", got, err)
 	}
-	if p, err := h.svc.WakeProgress(ctx, b.ID); err != nil || p.Awake() || p.Phase != WakePhaseBox || p.Status != StatusFrozen {
-		t.Fatalf("waking a box being frozen still waits for the box: %+v %v", p, err)
+	if p, err := h.svc.WakeProgress(ctx, b.ID); err != nil || p.Awake() || p.Phase != WakePhaseBox || p.Status != StatusFrozen || p.Doing != WakeFreezing {
+		t.Fatalf("waking a box being frozen still waits for the box, which is going to sleep: %+v %v", p, err)
 	}
 	type woke struct {
 		box *Box

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
+import type { WakeProgress } from '../api/types';
 import { reportError } from './clientLog';
 
 // boxWake.ts — while a person has a box open in the app, a frozen box wakes on its own, without waiting for the AI to wake it.
 // control's POST /v1/boxes/:id/wake (with presence) records that a person is looking and wakes a frozen box: awake within 8 seconds (a phone frozen with it reconnects too, and iPhone reopens the app from before freezing)
-// returns {status}; while still waking it returns 202 {status, phase, phone} and finishes in the background, so this asks again a few seconds later; no room returns 503 {error, reason} (reason says which host it waits for); out of points returns 402.
+// returns {status}; while still waking it returns 202 {status, phase, phone, doing} and finishes in the background, so this asks again a few seconds later; no room returns 503 {error, reason} (reason says which host it waits for); out of points returns 402.
 // A page with a box open checks in every minute: control doesn't freeze it, or freeze the phone first, for 10 minutes after the last check-in. After 30 minutes without the person touching anything on the page, check-ins stop
 // (a forgotten window shouldn't keep a box billing), and the box freezes as usual afterwards; one touch wakes it again.
 
@@ -41,8 +42,8 @@ export interface WakeWait {
   phase: 'box' | 'phone';
   phone: string;
   host: WakeHost;
-  // The box is archived and being restored from a cold snapshot (control's WakeProgress.restoring)
-  restoring?: boolean;
+  // What control is doing with the box during phase box (WakeProgress.doing)
+  doing?: WakeProgress['doing'];
 }
 
 // WakeTarget — what this page opens, deciding how far the wake must get: web is a web page running in the box, openable once the box is awake;
@@ -62,11 +63,11 @@ export async function wakeUntilAwake(token: string, boxId: string, target: WakeT
     try {
       const progress = await api.wakeBox(token, boxId, true);
       if (!progress?.phase || !WAITS_FOR[target].includes(progress.phase)) return;
-      wait = { since: wait?.since || Date.now(), phase: progress.phase, phone: progress.phone || '', host: '', restoring: !!progress.restoring || wait?.restoring };
+      wait = { since: wait?.since || Date.now(), phase: progress.phase, phone: progress.phone || '', host: '', doing: progress.doing };
     } catch (reason) {
       if (!wakeRetryable(reason)) throw reason;
       const host = wakeHost(reason);
-      wait = { since: wait?.since || Date.now(), phase: wait?.phase || 'box', phone: wait?.phone || '', host, restoring: wait?.restoring };
+      wait = { since: wait?.since || Date.now(), phase: wait?.phase || 'box', phone: wait?.phone || '', host, doing: wait?.doing };
       delay = host === 'adding' ? WAKE_RETRY_ADDING_MS : host === 'none' ? WAKE_RETRY_NO_HOST_MS : WAKE_RETRY_MS;
     }
     if (cancelled()) return;
@@ -132,7 +133,7 @@ export function useBoxAwake(boxId: string, token: string, target: WakeTarget, fr
     const run = async () => {
       let waited = false;
       // The list already says it is frozen: start counting the wait right away, without waiting for the first response
-      if (frozen) setWait((value) => value || { since: Date.now(), phase: 'box', phone: '', host: '', restoring: archived });
+      if (frozen) setWait((value) => value || { since: Date.now(), phase: 'box', phone: '', host: '', doing: archived ? 'restoring' : undefined });
       try {
         // Count from the moment the screen started waiting: don't restart from 0 when the wake's first response arrives (the person would see 4 seconds jump back to 3)
         await wakeUntilAwake(token, boxId, target, (value) => { waited = true; setWait((prev) => ({ ...value, since: prev?.since || value.since })); }, () => cancelled);

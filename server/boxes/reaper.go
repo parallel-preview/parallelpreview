@@ -296,6 +296,10 @@ func (r *Reaper) checkMicroVM(ctx context.Context, list []*Box, now time.Time) {
 		if r.freezeBackingOff(b.ID, now) {
 			continue
 		}
+		// The list may be minutes old: another box's folders were being saved earlier this round. Someone may have opened this box in the app since.
+		if cur, err := s.store.Get(ctx, b.ID); err != nil || personSeen(cur, s.now()) || wokenAhead(cur, s.now()) {
+			continue
+		}
 		// Freeze only if no call came in after the list was read: calls arriving meanwhile (asking boxd, checking takeovers and phones) get to use the box.
 		switch err := s.freezeIdle(ctx, b, now.Add(-idleFor)); {
 		case err == nil:

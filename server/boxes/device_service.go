@@ -571,7 +571,7 @@ func (s *Service) refreezeForSleepingBox(ctx context.Context, b *Box, d *Device)
 	return true
 }
 
-// thawDevices is the reap loop's retry: the box is ready but its phones stayed frozen for lack of a slot; if a slot is claimed this time, bring them back and attach.
+// thawDevices brings back and attaches the frozen phones of a box that is ready: the reap loop's retry for phones that stayed frozen for lack of a slot, and a box whose own freeze was called off after its phones froze (awake).
 func (s *Service) thawDevices(ctx context.Context, b *Box) {
 	s.finishDeviceThaws(ctx, b, s.claimFrozenDevices(ctx, b))
 }

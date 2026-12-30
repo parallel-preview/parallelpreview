@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -483,17 +484,23 @@ func (s *Service) finishColdRestore(ctx context.Context, b *Box, row PlacementRo
 // boxd gives this end reason to jobs that were still running in a previous boot.
 const rebootEnded = "the box restarted"
 
+// endedByReboot reports a job that a restart of the box ended, no longer than 10 minutes before since.
+func endedByReboot(p ProcStatus, since time.Time) bool {
+	if !strings.HasPrefix(p.EndReason, rebootEnded) {
+		return false
+	}
+	finished, err := time.Parse(time.RFC3339Nano, p.FinishedAt)
+	return err == nil && !finished.Before(since.Add(-10*time.Minute))
+}
+
+// rerunRequest is the call that starts an ended background job again; false when the job cannot be started from what boxd lists.
 // GET /procs only carries readyWhen. The log pattern may contain spaces, slashes and " or ".
-func restoreCommand(p ProcStatus, since time.Time) (ExecRequest, bool) {
-	if p.Foreground || p.Running || p.BgID == "" || p.Cmd == "" || !strings.HasPrefix(p.EndReason, rebootEnded) {
+func rerunRequest(p ProcStatus) (ExecRequest, bool) {
+	if p.Foreground || p.Running || p.BgID == "" || p.Cmd == "" {
 		return ExecRequest{}, false
 	}
 	// boxd may have masked secret values in the command. Don't rerun the mask as a shell wildcard.
 	if strings.Contains(p.Cmd, "****") || (p.User != "" && p.User != "root" && p.User != "tester") {
-		return ExecRequest{}, false
-	}
-	finished, err := time.Parse(time.RFC3339Nano, p.FinishedAt)
-	if err != nil || finished.Before(since.Add(-10*time.Minute)) {
 		return ExecRequest{}, false
 	}
 	req := ExecRequest{Cmd: p.Cmd, Cwd: p.Cwd, User: p.User, Owner: p.Owner, Background: true, Note: p.Note}
@@ -511,8 +518,8 @@ func restoreCommand(p ProcStatus, since time.Time) (ExecRequest, bool) {
 	return req, true
 }
 
-// rerunBackground uses boxd's background job list, without logs. Reading the whole history through exec gets only
-// the last 16 KiB, so a box with a longer history would miss earlier services. Dependencies started earlier start first.
+// rerunBackground starts the background jobs again that the box's restart ended. It uses boxd's background job list, without logs. Reading the whole history through exec gets only
+// the last 16 KiB, so a box with a longer history would miss earlier services.
 func (s *Service) rerunBackground(ctx context.Context, b *Box, since time.Time) []string {
 	ectx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -521,33 +528,44 @@ func (s *Service) rerunBackground(ctx context.Context, b *Box, since time.Time) 
 		log.Printf("[boxes] box %s restored: list its background commands: %v", b.ID, err)
 		return nil
 	}
-	sort.SliceStable(procs, func(i, j int) bool { return procs[i].StartedAt < procs[j].StartedAt })
-	var out []string
-	for _, rec := range procs {
-		req, ok := restoreCommand(rec, since)
+	restarted, _ := s.rerun(ectx, b, slices.DeleteFunc(procs, func(p ProcStatus) bool { return !endedByReboot(p, since) }), "restart after restoring from the archived copy")
+	return restarted
+}
+
+// rerun starts these ended background jobs again, those started earlier first (later ones may depend on them), and names the ones it started and the ones it could not. note is for jobs that have none of their own.
+func (s *Service) rerun(ctx context.Context, b *Box, ended []ProcStatus, note string) (restarted, not []string) {
+	sort.SliceStable(ended, func(i, j int) bool { return ended[i].StartedAt < ended[j].StartedAt })
+	for _, rec := range ended {
+		label := jobLabel(rec)
+		req, ok := rerunRequest(rec)
 		if !ok {
+			not = append(not, strconv.Quote(label))
 			continue
 		}
 		if req.Note == "" {
-			req.Note = "restart after restoring from the archived copy"
+			req.Note = note
 		}
-		started, err := s.boxd.Exec(ectx, b, b.BoxToken, req)
-		label := rec.Note
-		if label == "" {
-			label = firstLine(rec.Cmd, 60)
+		started, err := s.boxd.Exec(ctx, b, b.BoxToken, req)
+		if err == nil && started.BgID == "" {
+			err = errors.New("boxd returned no background id")
 		}
 		if err != nil {
-			log.Printf("[boxes] box %s restored: restart %q: %v", b.ID, label, err)
+			log.Printf("[boxes] box %s: restart %q (%s): %v", b.ID, label, rec.BgID, err)
+			not = append(not, strconv.Quote(label))
 			continue
 		}
-		if started.BgID == "" {
-			log.Printf("[boxes] box %s restored: no background id for %s", b.ID, rec.BgID)
-			continue
-		}
-		log.Printf("[boxes] box %s restored: restarted %q as %s (was %s)", b.ID, label, started.BgID, rec.BgID)
-		out = append(out, fmt.Sprintf("%q (%s)", label, started.BgID))
+		log.Printf("[boxes] box %s: restarted %q as %s (was %s)", b.ID, label, started.BgID, rec.BgID)
+		restarted = append(restarted, fmt.Sprintf("%q (%s)", label, started.BgID))
 	}
-	return out
+	return restarted, not
+}
+
+// jobLabel is what a background command is called on the timeline: its note, or the start of its command line.
+func jobLabel(p ProcStatus) string {
+	if p.Note != "" {
+		return p.Note
+	}
+	return firstLine(p.Cmd, 60)
 }
 
 func firstLine(s string, max int) string {

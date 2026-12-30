@@ -24,9 +24,9 @@ import (
 // Waking calls control's POST /v1/internal/boxes/:id/wake (X-Internal-Token), at most once per box per edge task every 15
 // seconds; other page loads in that window reuse the last result. The page returned to the browser is fixed content, with no
 // Host or key in it.
-// While the box isn't awake yet, the page says what it's waiting for and roughly how long (the reason control returns): all
-// hosts full, a new host starting, or the box moving hosts. Waiting for a new host and moving onto it can take about 10
-// minutes, which looks broken behind a bare "Waking this box…".
+// While the box isn't awake yet, the page says what it's waiting for and roughly how long (the reason control returns): the
+// box still going to sleep, all hosts full, a new host starting, or the box moving hosts. Waiting for a new host and moving
+// onto it can take about 10 minutes, which looks broken behind a bare "Waking this box…".
 
 var (
 	// ErrNoCredits is control answering 402: the account is out of credits and the box stays frozen.
@@ -35,6 +35,8 @@ var (
 	ErrNoRoom = errors.New("no host has room for the box")
 	// ErrHostStarting is control answering 503 reason host_starting: a new host is booting, or getting ready for a box this size.
 	ErrHostStarting = errors.New("a new host is starting for the box")
+	// ErrFreezing is control answering 202 reason freezing: the box was just going to sleep, and is woken once its memory is saved.
+	ErrFreezing = errors.New("the box is still going to sleep")
 	// ErrMoving is control answering 202 reason moving: still thawing, the box is moving to another host.
 	ErrMoving = errors.New("the box is moving to another host")
 	// ErrRestoring is control answering 202 reason restoring: an archived box is being restored from its cold snapshot (cold boot).
@@ -88,6 +90,8 @@ func (c *ControlWaker) Wake(ctx context.Context, boxID string) error {
 		return fmt.Errorf("%w: %w", ErrNoRoom, err)
 	case res.StatusCode == http.StatusServiceUnavailable && out.Reason == boxes.WakeHostStarting:
 		return fmt.Errorf("%w: %w", ErrHostStarting, err)
+	case res.StatusCode == http.StatusAccepted && out.Reason == boxes.WakeFreezing:
+		return fmt.Errorf("%w: %w", ErrFreezing, err)
 	case res.StatusCode == http.StatusAccepted && out.Reason == boxes.WakeMoving:
 		return fmt.Errorf("%w: %w", ErrMoving, err)
 	case res.StatusCode == http.StatusAccepted && out.Reason == boxes.WakeRestoring:
@@ -99,8 +103,8 @@ func (c *ControlWaker) Wake(ctx context.Context, boxID string) error {
 }
 
 const (
-	// wakeEvery: how often at most each edge task wakes the same box. wakeWait: how long to wait for control to thaw it; past
-	// that, treat it as moving hosts (control itself answers 202 moving after 8 seconds and keeps thawing).
+	// wakeEvery: how often at most each edge task wakes the same box. wakeWait: how long to wait for control to thaw it
+	// (control itself answers 202 with what the box is waiting for after 8 seconds, and keeps thawing).
 	wakeEvery = 15 * time.Second
 	wakeWait  = 10 * time.Second
 )
@@ -109,11 +113,12 @@ const (
 type wakeState int
 
 const (
-	wakeWaking        wakeState = iota // woken, or no reason given: the "waking" page
+	wakeWaking        wakeState = iota // woken, still resuming, or no reason given: the "waking" page
+	wakeFreezing                       // still going to sleep, woken right after (control answered 202 reason freezing)
 	wakeNoCredits                      // account out of credits (402)
 	wakeNoRoom                         // all hosts full, the pool is adding one
 	wakeHostStarting                   // a new host is starting
-	wakeMoving                         // moving hosts (control answered 202, or edge timed out after wakeWait)
+	wakeMoving                         // moving hosts (control answered 202 reason moving)
 	wakeRestoring                      // archived box being restored from its cold snapshot (control answered 202 reason restoring)
 	wakeNoCapableHost                  // no host can do what the box needs, and none is being added (control answered 503 reason no_capable_host)
 )
@@ -186,8 +191,9 @@ func (e *Edge) wake(ctx context.Context, id string) wakeState {
 		state = wakeRestoring
 	case errors.Is(err, ErrNoCapableHost):
 		state = wakeNoCapableHost
-	case errors.Is(err, ErrMoving), errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
-		// control is still thawing (or edge's own wait timed out): a thaw longer than a few seconds is almost always a host move
+	case errors.Is(err, ErrFreezing):
+		state = wakeFreezing
+	case errors.Is(err, ErrMoving):
 		state = wakeMoving
 	}
 	if err != nil && state != wakeNoCredits {
@@ -202,7 +208,7 @@ func (e *Edge) wake(ctx context.Context, id string) wakeState {
 }
 
 // serveWaiting answers a person opening the page of a box that isn't up yet: ask control for it and, depending on the result,
-// return the waking, hosts full, new host starting, moving or restoring page (503, reloading itself after a few seconds); out
+// return the waking, going to sleep, hosts full, new host starting, moving or restoring page (503, reloading itself after a few seconds); out
 // of credits returns 402 without reloading. A box already on its way back (claimed) is asked for too: control answers with
 // what it is waiting for and doesn't start it twice.
 func (e *Edge) serveWaiting(w http.ResponseWriter, r *http.Request, id string) {
@@ -246,6 +252,9 @@ func newFrozenPage(code, refresh int, title, heading, text string) frozenPage {
 var frozenPages = map[wakeState]frozenPage{
 	wakeWaking: newFrozenPage(http.StatusServiceUnavailable, 3, "Waking this box", "Waking this box…",
 		"This page reloads by itself in a few seconds."),
+	wakeFreezing: newFrozenPage(http.StatusServiceUnavailable, 3, "Waking this box", "This box was just going to sleep…",
+		"It had not been used for a while, so its state is being saved. That takes well under a minute, and then it wakes right away. "+
+			"This page reloads by itself and opens the box when it is ready."),
 	wakeNoCredits: newFrozenPage(http.StatusPaymentRequired, 0, "This box is paused", "This box is paused",
 		"The account that owns it is out of credits, so the box stays paused. Add credits, then reload this page."),
 	wakeNoRoom: newFrozenPage(http.StatusServiceUnavailable, 5, "Waiting for room for this box", "Waiting for room for this box…",

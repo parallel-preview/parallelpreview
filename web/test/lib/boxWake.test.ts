@@ -65,17 +65,32 @@ describe('wakeUntilAwake', () => {
     expect(waits.map((wait) => wait.phase)).toEqual(['box']);
   });
 
-  it('says when the box is being restored from its archived copy', async () => {
+  it('says what the server is doing with the box at that moment', async () => {
     h.wakeBox
-      .mockResolvedValueOnce({ status: 'archived', phase: 'box', restoring: true })
-      .mockResolvedValueOnce({ status: 'claimed', phase: 'box', restoring: true })
+      .mockResolvedValueOnce({ status: 'frozen', phase: 'box', doing: 'freezing' })
+      .mockResolvedValueOnce({ status: 'frozen', phase: 'box', doing: 'thawing' })
+      .mockResolvedValueOnce({ status: 'frozen', phase: 'box', doing: 'moving' })
+      .mockResolvedValueOnce({ status: 'ready', phase: 'phone', phone: 'android' })
       .mockResolvedValueOnce({ status: 'ready' });
-    const waits: { restoring?: boolean }[] = [];
+    const waits: { phase: string; doing?: string }[] = [];
     let done = false;
     void wakeUntilAwake('tok', 'bx1', 'screen', (wait) => waits.push(wait), () => false).then(() => { done = true; });
-    await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 3);
+    await vi.advanceTimersByTimeAsync(WAKE_POLL_MS * 5);
     expect(done).toBe(true);
-    expect(waits.map((wait) => wait.restoring)).toEqual([true, true]);
+    expect(waits.map((wait) => [wait.phase, wait.doing])).toEqual([['box', 'freezing'], ['box', 'thawing'], ['box', 'moving'], ['phone', undefined]]);
+  });
+
+  it('keeps saying an archived box is being restored when one answer is lost', async () => {
+    h.wakeBox
+      .mockResolvedValueOnce({ status: 'archived', phase: 'box', doing: 'restoring' })
+      .mockRejectedValueOnce(new ApiError(503, 'invalid_response', 'HTTP 503'))
+      .mockResolvedValueOnce({ status: 'ready' });
+    const waits: { doing?: string }[] = [];
+    let done = false;
+    void wakeUntilAwake('tok', 'bx1', 'screen', (wait) => waits.push(wait), () => false).then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(WAKE_POLL_MS + WAKE_RETRY_MS);
+    expect(done).toBe(true);
+    expect(waits.map((wait) => wait.doing)).toEqual(['restoring', 'restoring']);
   });
 
   // When control has no room it returns 503 {error, reason}: error is English for the AI, the screen speaks from reason
@@ -154,7 +169,7 @@ describe('useBoxAwake', () => {
     const since = state?.wait?.since;
     expect(since).toBeTypeOf('number');
     await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
-    await act(async () => { answer({ status: 'frozen', phase: 'box', restoring: true }); });
+    await act(async () => { answer({ status: 'frozen', phase: 'box', doing: 'thawing' }); });
     expect(state?.wait?.since).toBe(since);
   });
 

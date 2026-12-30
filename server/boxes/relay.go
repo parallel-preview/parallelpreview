@@ -303,7 +303,7 @@ func (r *Relay) authorizeWS(c *gin.Context, conn *websocket.Conn) (*Box, int) {
 
 // wakeForStream waits on this connection for the box to wake when a person opens a takeover, review or use screen while the
 // box is frozen (idle freeze), or was just woken and its frozen phone is still coming back.
-// While waiting it sends {type: waking, phase, phone} (WakeProgress) every two seconds so the app can say what it is waiting
+// While waiting it sends {type: waking, phase, phone, doing} (WakeProgress) every two seconds so the app can say what it is waiting
 // for; older apps ignore the message and keep showing "waking" after the handshake. If every host is full it retries after a
 // while with the connection held open (the app need not reconnect). If the box cannot wake (out of credits, reclaimed) it
 // sends {type: error} and closes with 4404 (the app stops reconnecting). The screen only opens once the phone is back: the
@@ -317,7 +317,7 @@ func (r *Relay) wakeForStream(ctx context.Context, w *wsWriter, b *Box) *Box {
 		log.Printf("[relay] person seen on %s: %v", b.ID, err)
 	}
 	progress := func(p WakeProgress) {
-		_ = w.json(gin.H{"type": "waking", "status": p.Status, "phase": p.Phase, "phone": p.Phone, "restoring": p.Restoring})
+		_ = w.json(gin.H{"type": "waking", "status": p.Status, "phase": p.Phase, "phone": p.Phone, "doing": p.Doing, "restoring": p.Restoring})
 	}
 	for {
 		fresh, err := r.svc.waitAwake(ctx, b, progress)

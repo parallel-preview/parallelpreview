@@ -68,7 +68,7 @@ func (s *Service) ReconcileHostVMs(ctx context.Context, hostID string, at time.T
 		switch {
 		case dead:
 			if b.Status == StatusFrozen {
-				if _, thawing, _, err := s.store.WakeState(ctx, b.ID); err != nil || thawing || stopRequested(b) || b.ColdURI != "" {
+				if w, err := s.store.WakeState(ctx, b.ID); err != nil || w.Thawing || stopRequested(b) || b.ColdURI != "" {
 					continue
 				}
 			} else if (b.Status != StatusReady && b.Status != StatusTakeover) || b.Freezing {
@@ -82,7 +82,7 @@ func (s *Service) ReconcileHostVMs(ctx context.Context, hostID string, at time.T
 			}
 			s.recordFrozenOnHost(ctx, hostID, b, reason)
 		case running && b.Status == StatusFrozen:
-			if _, thawing, _, err := s.store.WakeState(ctx, b.ID); err != nil || thawing {
+			if w, err := s.store.WakeState(ctx, b.ID); err != nil || w.Thawing {
 				continue
 			}
 			log.Printf("[boxes] box %s runs on host %s but is recorded frozen (a thaw finished after its caller left); finishing the thaw", b.ID, hostID)
@@ -126,7 +126,7 @@ func (s *Service) checkMissing(ctx context.Context, hostID string, b *Box) {
 	if err != nil || cur.Status != b.Status || cur.PlacementRef != b.PlacementRef || !onlyOnHost(cur) {
 		return
 	}
-	if _, thawing, _, err := s.store.WakeState(ctx, b.ID); err != nil || thawing {
+	if w, err := s.store.WakeState(ctx, b.ID); err != nil || w.Thawing {
 		return
 	}
 	if _, err := s.lostOnHost(ctx, cur, vmGoneReason); err != nil {

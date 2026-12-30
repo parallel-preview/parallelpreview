@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The waking cell says what it's waiting for from the reason control returns when it has no room: hosts being added (no_room, host_starting) says hosts are starting and it will wake even after leaving the page;
-// no host can run this box (no_capable_host, e.g. it needs a fixed egress) says to wait for a host update; otherwise the normal waking message.
+// no host can run this box (no_capable_host, e.g. it needs a fixed egress) says to wait for a host update; otherwise what control is doing with the box: still going to sleep, moving to
+// another host and coming back from its archive each have their own text, and a box resuming where it was has the normal waking message.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,8 @@ import type { BoxAwake, WakeWait } from '../../../src/lib/boxWake';
 import zhHant from '../../../src/locales/zh-Hant.json';
 import en from '../../../src/locales/en.json';
 import ja from '../../../src/locales/ja.json';
+import ko from '../../../src/locales/ko.json';
+import vi_ from '../../../src/locales/vi.json';
 
 vi.mock('../../../src/i18n/react', async (importOriginal) => ({ ...(await importOriginal<object>()), useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }) }));
 
@@ -40,7 +43,7 @@ describe('BoxWaking', () => {
   });
 
   it('no host can run the box: says so, even while restoring an archived box', async () => {
-    const box = await shown(waiting({ host: 'none', restoring: true }));
+    const box = await shown(waiting({ host: 'none', doing: 'restoring' }));
     expect(box.textContent).toBe('reviewWakingNoHostreviewWakingNoHostDetail');
     expect(box.dataset.host).toBe('none');
   });
@@ -51,11 +54,36 @@ describe('BoxWaking', () => {
     expect(box.dataset.host).toBeUndefined();
   });
 
-  it('every language has the texts, with the seconds waited while hosts are being added', () => {
-    const keys = ['reviewWakingHostAdding', 'reviewWakingHostAddingElapsed', 'reviewWakingNoHost', 'reviewWakingNoHostDetail'];
-    for (const locale of [zhHant, en, ja] as Record<string, string>[]) {
-      for (const key of keys) expect(locale[key], key).toBeTruthy();
-      expect(locale.reviewWakingHostAddingElapsed).toContain('{{seconds}}');
+  it('says what is really happening to the box: going to sleep, waking in place, moving, restoring', async () => {
+    const texts: Record<string, string> = {
+      freezing: 'boxFreezingboxFreezingElapsed',
+      thawing: 'reviewWakingBoxreviewWakingElapsed',
+      moving: 'boxMovingboxMovingElapsed',
+      restoring: 'boxRestoringArchivedboxRestoringArchivedElapsed',
+    };
+    for (const [doing, text] of Object.entries(texts)) {
+      const box = await shown(waiting({ doing: doing as WakeWait['doing'] }));
+      expect(box.textContent, doing).toBe(text);
+      expect(box.dataset.doing).toBe(doing);
+    }
+  });
+
+  it('something the page does not know yet: the plain waking text', async () => {
+    const box = await shown(waiting({ doing: 'polishing' as WakeWait['doing'] }));
+    expect(box.textContent).toBe('reviewWakingBoxreviewWakingElapsed');
+  });
+
+  it('the phone coming back is said even if the box was moved', async () => {
+    const box = await shown(waiting({ phase: 'phone', phone: 'ios', doing: 'moving' }));
+    expect(box.textContent).toBe('boxWakingPhoneIosboxWakingPhoneElapsed');
+  });
+
+  it('every language has the texts, with the seconds waited', () => {
+    const titles = ['reviewWakingHostAdding', 'reviewWakingNoHost', 'reviewWakingNoHostDetail', 'boxFreezing', 'boxMoving', 'boxRestoringArchived'];
+    const elapsed = ['reviewWakingHostAddingElapsed', 'boxFreezingElapsed', 'boxMovingElapsed', 'boxRestoringArchivedElapsed'];
+    for (const locale of [zhHant, en, ja, ko, vi_] as Record<string, string>[]) {
+      for (const key of titles) expect(locale[key], key).toBeTruthy();
+      for (const key of elapsed) expect(locale[key], key).toContain('{{seconds}}');
     }
   });
 });

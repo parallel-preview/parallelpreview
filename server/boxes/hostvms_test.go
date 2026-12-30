@@ -75,7 +75,7 @@ func TestHostReportLeavesAFreezeInProgressAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, freezingTTL); err != nil || !ok {
+	if ok, err := h.store.BeginFreeze(ctx, b.ID, time.Time{}, freezingTTL, true); err != nil || !ok {
 		t.Fatalf("begin freeze: %v %v", ok, err)
 	}
 	f.heartbeatAt(t, "h1", time.Now().Add(time.Second), []HostVMReport{{VMID: b.ID, State: "frozen", Parked: true}})

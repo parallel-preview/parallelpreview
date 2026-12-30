@@ -186,8 +186,6 @@ var waitPages = []waitPage{
 	{"no room", fmt.Errorf("%w: control answered 503: {}", ErrNoRoom), "Waiting for room for this box…", "expect 5 to 10 minutes"},
 	{"host starting", fmt.Errorf("%w: control answered 503: {}", ErrHostStarting), "Starting a new machine for this box…", "takes about 3 minutes"},
 	{"moving", fmt.Errorf("%w: control answered 202: {}", ErrMoving), "Moving this box to another machine…", "takes about 2 to 3 minutes"},
-	// control didn't answer within 10 seconds (a control that doesn't answer 202 while moving): still thawing, treated as moving
-	{"edge gave up waiting", fmt.Errorf("Post \"http://control/v1/internal/boxes/x/wake\": %w", context.DeadlineExceeded), "Moving this box to another machine…", "takes about 2 to 3 minutes"},
 }
 
 func assertWaitPage(t *testing.T, what string, r response, p waitPage) {
@@ -250,6 +248,30 @@ func TestFrozenPageSaysNoMachineCanRunTheBox(t *testing.T) {
 	}
 	assertSceneHeaders(t, "no capable host", r.header)
 	assertNoEcho(t, "no capable host", r.body)
+}
+
+// Only a box that is moving is said to move: one still going to sleep has a page of its own, and one that is resuming, or whose
+// wake has no answer within the edge's own wait, has the plain "waking" page. All of them reload themselves.
+func TestFrozenPageSaysMovingOnlyWhenItMoves(t *testing.T) {
+	for _, c := range []struct {
+		what, heading string
+		err           error
+	}{
+		{"still going to sleep", "This box was just going to sleep…", fmt.Errorf("%w: control answered 202: {}", ErrFreezing)},
+		{"resuming", "Waking this box…", errors.New("control answered 202: {\"status\":\"frozen\",\"reason\":\"thawing\"}")},
+		{"no answer yet", "Waking this box…", fmt.Errorf("Post \"http://control/v1/internal/boxes/x/wake\": %w", context.DeadlineExceeded)},
+	} {
+		_, _, url := frozenEdge(t, &fakeWaker{err: c.err})
+		r := send(t, url, http.MethodGet, frozenHost, "/", navigation)
+		if r.code != http.StatusServiceUnavailable || r.header.Get("Retry-After") != "3" || !strings.Contains(r.body, `<meta http-equiv="refresh" content="3">`) {
+			t.Fatalf("%s: %d %v\n%s", c.what, r.code, r.header, r.body)
+		}
+		if !strings.Contains(r.body, c.heading) || strings.Contains(r.body, "another machine") {
+			t.Fatalf("%s: the page should say %q and nothing about moving:\n%s", c.what, c.heading, r.body)
+		}
+		assertSceneHeaders(t, c.what, r.header)
+		assertNoEcho(t, c.what, r.body)
+	}
 }
 
 // Waiting all the way through: hosts full → new host starting → moving → woken (the "waking" page, cache dropped). While
@@ -461,7 +483,7 @@ func TestWaitingPageStaysUntilTheBoxIsReady(t *testing.T) {
 
 // ControlWaker calls control's POST /v1/internal/boxes/:id/wake with X-Internal-Token; 200 is success, 402 is ErrNoCredits;
 // 503 reason no_room/host_starting/no_capable_host is ErrNoRoom/ErrHostStarting/ErrNoCapableHost, 202 reason moving is
-// ErrMoving; anything else is an error.
+// ErrMoving and freezing is ErrFreezing; anything else is an error.
 func TestControlWakerCallsTheInternalEndpoint(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
@@ -484,6 +506,12 @@ func TestControlWakerCallsTheInternalEndpoint(t *testing.T) {
 		case "/v1/internal/boxes/movingbox/wake":
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, `{"status":"frozen","reason":"moving"}`)
+		case "/v1/internal/boxes/sleepybox/wake":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"status":"frozen","reason":"freezing"}`)
+		case "/v1/internal/boxes/resumingbox/wake":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"status":"frozen","reason":"thawing"}`)
 		case "/v1/internal/boxes/nohostbox/wake":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":"box nohostbox is frozen and no host can resume it right now: this box needs a host that can give it a dedicated egress IP (egress: dedicated). …","reason":"no_capable_host"}`)
@@ -507,23 +535,25 @@ func TestControlWakerCallsTheInternalEndpoint(t *testing.T) {
 	if err := c.Wake(ctx, "gonebox"); err == nil || !strings.Contains(err.Error(), "410") {
 		t.Fatalf("410: %v", err)
 	}
-	for id, want := range map[string]error{"fullbox": ErrNoRoom, "newhostbox": ErrHostStarting, "movingbox": ErrMoving, "nohostbox": ErrNoCapableHost} {
+	for id, want := range map[string]error{"fullbox": ErrNoRoom, "newhostbox": ErrHostStarting, "movingbox": ErrMoving, "sleepybox": ErrFreezing, "nohostbox": ErrNoCapableHost} {
 		if err := c.Wake(ctx, id); !errors.Is(err, want) || !strings.Contains(err.Error(), "control answered") {
 			t.Fatalf("%s: want %v with control's answer, got %v", id, want, err)
 		}
 	}
-	err := c.Wake(ctx, "oldcontrolbox")
-	if err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("503 without a reason: %v", err)
-	}
-	for _, known := range []error{ErrNoRoom, ErrHostStarting, ErrMoving, ErrNoCredits, ErrNoCapableHost} {
-		if errors.Is(err, known) {
-			t.Fatalf("503 without a reason must not be read as %v", known)
+	for id, status := range map[string]string{"oldcontrolbox": "503", "resumingbox": "202"} {
+		err := c.Wake(ctx, id)
+		if err == nil || !strings.Contains(err.Error(), status) {
+			t.Fatalf("%s: %v", id, err)
+		}
+		for _, known := range []error{ErrNoRoom, ErrHostStarting, ErrFreezing, ErrMoving, ErrRestoring, ErrNoCredits, ErrNoCapableHost} {
+			if errors.Is(err, known) {
+				t.Fatalf("%s must not be read as %v", id, known)
+			}
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 8 || seen[0] != "POST /v1/internal/boxes/okbox/wake tok" {
+	if len(seen) != 10 || seen[0] != "POST /v1/internal/boxes/okbox/wake tok" {
 		t.Fatalf("requests: %q", seen)
 	}
 }

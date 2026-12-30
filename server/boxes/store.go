@@ -582,7 +582,7 @@ func (s *Store) SetParkedURI(ctx context.Context, id, uri string) error {
 // ClaimThaw holds this box's resume for ttl: only one resume runs per box at a time, across control tasks too.
 // A resume on another host spends minutes exporting and downloading; two in parallel would each move a copy and leave two identical boxes running. Returns false if no longer frozen or held by someone else.
 func (s *Store) ClaimThaw(ctx context.Context, id string, ttl time.Duration) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE boxes SET thaw_claimed_until = now() + $2::interval
+	res, err := s.db.ExecContext(ctx, `UPDATE boxes SET thaw_claimed_until = now() + $2::interval, thaw_moving = false
 		WHERE id = $1 AND status = 'frozen' AND (thaw_claimed_until IS NULL OR thaw_claimed_until < now())`, id, ttl.String())
 	if err != nil {
 		return false, err
@@ -592,32 +592,88 @@ func (s *Store) ClaimThaw(ctx context.Context, id string, ttl time.Duration) (bo
 }
 
 func (s *Store) ReleaseThaw(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET thaw_claimed_until = NULL WHERE id = $1`, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET thaw_claimed_until = NULL, thaw_moving = false WHERE id = $1`, id)
 	return err
 }
 
+// MarkThawMoving records that the thaw holding this box is copying its saved state to another host, which takes minutes (WakeState tells whoever is waiting). ReleaseThaw clears it.
+func (s *Store) MarkThawMoving(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET thaw_moving = true WHERE id = $1 AND thaw_claimed_until > now()`, id)
+	return err
+}
+
+// How far the freeze holding a box is (boxes.freeze_stage, migration 003).
+const (
+	freezeStageSaving    = "saving"     // its folders are being saved; whoever needs the box calls the freeze off (CallOffFreeze)
+	freezeStageCalledOff = "called_off" // someone did; the box is theirs once the save has stopped (EndFreeze)
+)
+
 // BeginFreeze holds a box to be frozen for ttl (migration 081): the box is still ready and nobody else is freezing it; when idleBefore is non-zero,
 // its last use must also be earlier (never-used boxes follow the reaper's own check), meaning no call came in after the reaper decided to freeze it. Returns true if held.
-// While held, BeginUse records no use and callers wait for the freeze and then thaw; the hold is cleared by the transition to frozen or by EndFreeze.
-func (s *Store) BeginFreeze(ctx context.Context, id string, idleBefore time.Time, ttl time.Duration) (bool, error) {
+// While held, BeginUse records no use. With canCallOff, whoever needs the box calls the freeze off (CallOffFreeze) until CommitFreeze; otherwise, and after CommitFreeze,
+// callers wait for the freeze and then thaw. The hold is cleared by the transition to frozen or by EndFreeze.
+func (s *Store) BeginFreeze(ctx context.Context, id string, idleBefore time.Time, ttl time.Duration, canCallOff bool) (bool, error) {
 	var cutoff any
 	if !idleBefore.IsZero() {
 		cutoff = idleBefore
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE boxes SET freezing_until = now() + $3::interval
+	stage := ""
+	if canCallOff {
+		stage = freezeStageSaving
+	}
+	return s.updatedOne(ctx, `UPDATE boxes SET freezing_until = now() + $3::interval, freeze_stage = $4
 		WHERE id = $1 AND status = 'ready' AND (freezing_until IS NULL OR freezing_until < now())
-			AND ($2::timestamptz IS NULL OR last_used_at IS NULL OR last_used_at < $2::timestamptz)`, id, cutoff, ttl.String())
+			AND ($2::timestamptz IS NULL OR last_used_at IS NULL OR last_used_at < $2::timestamptz)`, id, cutoff, ttl.String(), stage)
+}
+
+// calledOffTTL is how long the hold of a called-off freeze lasts at most: stopping the save and starting programs again (Service.resumeAfterSave) fits in it;
+// if the control task that was freezing the box is gone, whoever called it off gets the box after this.
+const calledOffTTL = 90 * time.Second
+
+// CallOffFreeze calls off the freeze of a box whose folders are still being saved, because someone needs the box now. It counts as what waking it from frozen counts as
+// (transition): a use, or for a wake-ahead the time the box stays awake for the person; either way the reaper does not start over next round.
+// The box stays held until the freeze has let go of it (EndFreeze), at most calledOffTTL.
+// Returns false when there is nothing to call off: not being frozen, someone else already did, or the freeze has gone too far (CommitFreeze) and has to be waited for.
+func (s *Store) CallOffFreeze(ctx context.Context, id string) (bool, error) {
+	used := `last_used_at = now(), woken_ahead_at = NULL, woken_ahead_until = NULL, kept_frozen_at = NULL`
+	if wakingAhead(ctx) {
+		used = `woken_ahead_at = now(), woken_ahead_until = now() + '` + wakeAheadFor.String() + `'::interval`
+	}
+	return s.updatedOne(ctx, `UPDATE boxes SET freeze_stage = '`+freezeStageCalledOff+`', freezing_until = LEAST(freezing_until, now() + '`+calledOffTTL.String()+`'::interval), `+used+`
+		WHERE id = $1 AND status = 'ready' AND freeze_stage = '`+freezeStageSaving+`' AND `+freezingNow, id)
+}
+
+// FreezeCalledOff: someone called off the freeze holding this box.
+func (s *Store) FreezeCalledOff(ctx context.Context, id string) (bool, error) {
+	var off bool
+	err := s.db.QueryRowContext(ctx, `SELECT freeze_stage = '`+freezeStageCalledOff+`' FROM boxes WHERE id = $1`, id).Scan(&off)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return off, err
+}
+
+// CommitFreeze is the last look before the machine is paused: from here on nobody calls the freeze off, and the hold lasts ttl again. Returns false when it must not go on:
+// someone called it off, someone stopped the box, or the hold ran out.
+func (s *Store) CommitFreeze(ctx context.Context, id string, ttl time.Duration) (bool, error) {
+	return s.updatedOne(ctx, `UPDATE boxes SET freeze_stage = '', freezing_until = now() + $2::interval
+		WHERE id = $1 AND status = 'ready' AND freeze_stage <> '`+freezeStageCalledOff+`' AND `+freezingNow, id, ttl.String())
+}
+
+// EndFreeze releases BeginFreeze's hold (when the freeze did not go through; a successful freeze is cleared by transition).
+func (s *Store) EndFreeze(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET freezing_until = NULL, freeze_stage = '' WHERE id = $1`, id)
+	return err
+}
+
+// updatedOne runs an UPDATE that takes a box only when its row still matches, and reports whether it did.
+func (s *Store) updatedOne(ctx context.Context, q string, args ...any) (bool, error) {
+	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
-}
-
-// EndFreeze releases BeginFreeze's hold (when freezing failed; a successful freeze is cleared by transition).
-func (s *Store) EndFreeze(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE boxes SET freezing_until = NULL WHERE id = $1`, id)
-	return err
 }
 
 // Freezing: the reaper is freezing this box (BeginFreeze's hold has not expired).
@@ -706,25 +762,42 @@ func (s *Store) SetScreenInUse(ctx context.Context, id string, inUse bool) error
 	return err
 }
 
-// WakeState is how far a box a person opened has woken: the box status, whether the resume hold is still there (ClaimThaw until Thaw finishes, including waiting for the phone to reattach),
-// and the platform of a phone not yet back (empty if none): frozen or thawing, or already ready with the reattach hold still there (attach_claimed_until),
-// i.e. the one reattaching to the box (there are seconds between deviced reporting ready and boxd attaching, whether from resume, reaper retry or open-on-demand; without it the
-// box's screen is not the phone yet during those seconds); plus a missing review phone being replaced (phone_restore, from dialing the phone to reinstalling and opening the app).
-// Reads the table, not memory: resumes and phone replacement may run on another control task. A box the reaper is freezing returns frozen (outwardStatus): wait for it to freeze and thaw; it is not awake.
-func (s *Store) WakeState(ctx context.Context, id string) (status string, thawing bool, phone string, err error) {
+// WakeState is how far a box a person opened has woken.
+type WakeState struct {
+	// Status is the box status; a box being frozen reads as frozen (outwardStatus): it is not awake.
+	Status string
+	// Freezing: the box is on its way to sleep and cannot be called back any more (CommitFreeze, or a freeze that is not called off): it wakes after that.
+	Freezing bool
+	// Thawing: the resume hold is still there (ClaimThaw until Thaw finishes, including waiting for the phone to reattach).
+	Thawing bool
+	// Moving: that resume is copying the box to another host (MarkThawMoving).
+	Moving bool
+	// Phone is the platform of a phone not yet back (empty if none): frozen or thawing, or already ready with the reattach hold still there (attach_claimed_until),
+	// i.e. the one reattaching to the box (there are seconds between deviced reporting ready and boxd attaching, whether from resume, reaper retry or open-on-demand; without it the
+	// box's screen is not the phone yet during those seconds); plus a missing review phone being replaced (phone_restore, from dialing the phone to reinstalling and opening the app).
+	Phone string
+}
+
+// WakeState reads the table, not memory: freezes, resumes and phone replacement may run on another control task.
+func (s *Store) WakeState(ctx context.Context, id string) (WakeState, error) {
+	var w WakeState
 	var freezing bool
+	var stage string
 	// An iPhone that only opens on demand (device_wake.go's parkedOnDemand) does not count as "phone still coming back" while frozen: it will not open unless someone wants it.
-	err = s.db.QueryRowContext(ctx, `SELECT b.status, COALESCE(b.thaw_claimed_until > now(), false),
+	err := s.db.QueryRowContext(ctx, `SELECT b.status, COALESCE(b.thaw_claimed_until > now(), false), b.thaw_moving,
 		COALESCE((SELECT d.platform FROM devices d WHERE d.box_id = b.id
 			AND (d.status IN ('frozen', 'thawing') OR (d.status = 'ready' AND d.attach_claimed_until > now()))
 			AND NOT (d.status = 'frozen' AND d.wanted_at IS NULL AND d.platform = 'ios' AND d.kind = 'phone' AND $2 = ANY(b.boxd_features))
 			ORDER BY d.created_at LIMIT 1),
-			CASE WHEN b.phone_restore_until > now() THEN NULLIF(b.phone_restore, '') END, ''), `+freezingNow+`
-		FROM boxes b WHERE b.id = $1`, id, FeatureIOSPark).Scan(&status, &thawing, &phone, &freezing)
+			CASE WHEN b.phone_restore_until > now() THEN NULLIF(b.phone_restore, '') END, ''), `+freezingNow+`, b.freeze_stage
+		FROM boxes b WHERE b.id = $1`, id, FeatureIOSPark).Scan(&w.Status, &w.Thawing, &w.Moving, &w.Phone, &freezing, &stage)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
-	return outwardStatus(status, freezing), thawing, phone, err
+	w.Freezing = freezing && w.Status == StatusReady && stage == ""
+	w.Moving = w.Moving && w.Thawing
+	w.Status = outwardStatus(w.Status, freezing)
+	return w, err
 }
 
 // Touch bumps last_used_at; if the context carries an agent id (X-Psbx-Agent) it also records which agent touched it;
@@ -809,7 +882,7 @@ func (s *Store) transition(ctx context.Context, id string, ev Event, reason, box
 		q += `, stop_requested_at = NULL`
 	case StatusFrozen:
 		// Frozen: clear BeginFreeze's hold so waiting calls see frozen and thaw. The wake-ahead period ends (kept_frozen_at stays for reclaim)
-		q += `, frozen_at = now(), freezing_until = NULL, woken_ahead_at = NULL, woken_ahead_until = NULL`
+		q += `, frozen_at = now(), freezing_until = NULL, freeze_stage = '', woken_ahead_at = NULL, woken_ahead_until = NULL`
 	case StatusTerminated, StatusInterrupted:
 		q += `, terminated_at = COALESCE(terminated_at, now())`
 	}

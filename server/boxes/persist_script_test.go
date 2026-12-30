@@ -644,3 +644,115 @@ func TestPersistSavesOneAtATimeOnARealBox(t *testing.T) {
 		}
 	}
 }
+
+// A freeze called off midway, on the real scripts: the save is cut off after it asked the programs to end. Going on ends what is left of it, clears its half-packed files, waits for those programs
+// to be gone (killing one that does not go), says which command each belonged to, and starts a container that ended with them again. A save of another folder, and its half-packed files, are left alone.
+func TestPersistGoesOnAfterASaveThatWasCalledOffOnARealBox(t *testing.T) {
+	name, dir := persistScriptFolder(t)
+	const term = "signal.signal(signal.SIGTERM, flush)"
+	inJob := func(cmd *exec.Cmd, job string) *exec.Cmd {
+		cmd.Env = append(os.Environ(), "PSBX_JOB_ID="+job)
+		return cmd
+	}
+	server := persistStart(t, dir, inJob(exec.Command("python3", persistProgram(t, term), filepath.Join(dir, "server")), "a1b2c3"))
+	stuck := persistStart(t, dir, inJob(exec.Command("python3", persistProgram(t, "signal.signal(signal.SIGTERM, note)"), filepath.Join(dir, "stuck")), "d4e5f6"))
+	loose := persistStart(t, dir, inJob(exec.Command("python3", persistProgram(t, term), filepath.Join(dir, "loose")), ""))
+	outside := persistHolder(t, filepath.Join(t.TempDir(), "outside"), term)
+	go func() { _ = server.Wait() }()
+	go func() { _ = loose.Wait() }()
+	go func() { _ = stuck.Wait() }()
+
+	container := ""
+	if image := os.Getenv("PERSIST_SCRIPT_IMAGE"); image != "" {
+		container = "persist-" + name
+		if out, err := exec.Command("docker", "run", "-d", "--name", container, "-v", dir+":"+dir, image, "sh", "-c",
+			"exec 3>>"+dir+"/db; trap 'exit 0' TERM; while :; do sleep 0.1; done").CombinedOutput(); err != nil {
+			t.Fatalf("container: %v %s", err, out)
+		}
+		t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", container).Run() })
+	}
+
+	// Another folder is being saved at the same time, by someone else
+	other := "/persist/.save-" + name + "x"
+	if err := os.MkdirAll(other+".AbC123", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(other + ".AbC123"); _ = os.Remove(other + ".lock") })
+	holding := persistStart(t, other, exec.Command("bash", "-c", "exec 9>"+other+".lock; flock 9; echo up; exec sleep 60"))
+
+	round := "t" + name
+	save := exec.Command("bash", "-c", persistSaveScript)
+	save.Dir = "/"
+	save.Env = append(os.Environ(), "PSBX_PERSIST_NAME="+name, "PSBX_PERSIST_URL=http://127.0.0.1:1/none", "PSBX_PERSIST_MAX=1000000", "PSBX_PERSIST_QUIESCE=1", "PSBX_PERSIST_ROUND="+round)
+	if err := save.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = save.Wait() }()
+	for began := time.Now(); persistRunning(server) || persistRunning(loose); time.Sleep(20 * time.Millisecond) {
+		if time.Since(began) > 15*time.Second {
+			t.Fatal("the save never asked the programs to end")
+		}
+	}
+	// What a save cut off while packing leaves
+	half := "/persist/.save-" + name + ".AbC123"
+	if err := os.MkdirAll(half, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(half) })
+
+	began := time.Now()
+	out, err := runPersistScript(t, persistResumeScript, map[string]string{"PSBX_PERSIST_RESUME": round})
+	if err != nil {
+		t.Fatalf("go on: %v %s", err, out)
+	}
+	if took := time.Since(began); took > 25*time.Second {
+		t.Fatalf("a program that does not go gets the time it was given, no more: took %s", took)
+	}
+	if persistRunning(save) {
+		t.Fatal("the save must not go on")
+	}
+	if persistRunning(stuck) || !persistRunning(outside) || !persistRunning(holding) {
+		t.Fatalf("stopped: the one asked %v, one outside the folder %v, another folder's save %v", !persistRunning(stuck), !persistRunning(outside), !persistRunning(holding))
+	}
+	var said struct {
+		Ended []struct{ Job, Name, Container string } `json:"ended"`
+	}
+	if err := json.Unmarshal([]byte(out), &said); err != nil || strings.Contains(out, `"name":""`) {
+		t.Fatalf("output %q: %v", out, err)
+	}
+	jobs := map[string]string{}
+	restarted := ""
+	for _, e := range said.Ended {
+		if e.Container != "" {
+			restarted = e.Container
+			continue
+		}
+		jobs[e.Job] = e.Name
+	}
+	if len(jobs) != 3 || jobs["a1b2c3"] == "" || jobs["d4e5f6"] == "" || jobs[""] == "" {
+		t.Fatalf("each program with the command it belonged to: %s", out)
+	}
+	if restarted != container {
+		t.Fatalf("restarted container %q, want %q: %s", restarted, container, out)
+	}
+	if container != "" {
+		if state, _ := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", container).Output(); strings.TrimSpace(string(state)) != "true" {
+			t.Fatalf("the container runs again: %s", state)
+		}
+	}
+	if left, _ := filepath.Glob("/persist/.save-" + name + ".??????"); len(left) != 0 {
+		t.Fatalf("half-packed files left: %v", left)
+	}
+	if left, _ := filepath.Glob("/persist/.ended-*"); len(left) != 0 {
+		t.Fatalf("list left: %v", left)
+	}
+	if _, err := os.Stat(other + ".AbC123"); err != nil {
+		t.Fatalf("another folder's save is left alone: %v", err)
+	}
+
+	// A save that stopped nothing: nothing to say, and quick
+	began = time.Now()
+	if out, err := runPersistScript(t, persistResumeScript, map[string]string{"PSBX_PERSIST_RESUME": round + "b"}); err != nil || out != `{"ended":[]}` || time.Since(began) > 2*time.Second {
+		t.Fatalf("nothing was stopped: %q %v after %s", out, err, time.Since(began))
+	}
+}

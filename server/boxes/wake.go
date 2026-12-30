@@ -19,12 +19,15 @@ import (
 //     the takeover/handover screen connection (relay) also wakes a frozen box when it connects. Opening a frozen box wakes it, phones included, without waiting for the AI.
 // All share thawShared: a box is thawed only once at a time, and a caller giving up does not abandon a half-thawed box.
 // While the edge path is not awake yet it returns a reason, so the wake page says what it is waiting for and roughly how long, not just "Waking this box…".
+// The app gets the same from WakeProgress.
 
-// Reasons a wake is not done yet (the reason wake returns; edge picks its page by it).
+// Reasons a wake is not done yet (the reason wake returns; edge picks its page by it). The 202 ones are also what the platform is doing with the box right now (WakeProgress.Doing).
 const (
 	WakeNoRoom       = "no_room"       // no host has room and none is starting: the demand was just recorded, the host pool adds one next round (within a minute) (503)
 	WakeHostStarting = "host_starting" // a new host is booting, or just booted and still making the golden snapshot for this size (503)
-	WakeMoving       = "moving"        // still thawing: moving to another host, exporting from the original host to S3 and importing on the new one (202)
+	WakeFreezing     = "freezing"      // it was just going to sleep and its memory is being saved, a dozen or so seconds; it is woken right after (202)
+	WakeThawing      = "thawing"       // resuming where it was frozen (202)
+	WakeMoving       = "moving"        // moving to another host: exporting from the original host to S3 and importing on the new one, minutes (202)
 	WakeRestoring    = "restoring"     // an archived box is being restored from its cold snapshot (202, cold.go)
 	// WakeNoCapableHost: the box needs something of its host (fixed egress, cold-snapshot restore) that hosts from the current AMI cannot do either, so none is being added (503, capacityGap)
 	WakeNoCapableHost = "no_capable_host"
@@ -54,8 +57,8 @@ type ThawWaitError struct {
 
 func (e *ThawWaitError) Unwrap() error { return e.UserError }
 
-// wakeAnswerWait: edge's wake answers after at most this long (edge waits only 10 seconds). Resuming in place takes a second or two; anything slower
-// is almost always moving hosts (export and import, about 2 minutes): answer 202 moving, and the thaw still finishes in the background and records use.
+// wakeAnswerWait: edge's wake answers after at most this long (edge waits only 10 seconds). Resuming in place takes a second or two; past this
+// it answers 202 with what the box is waiting for, and the thaw still finishes in the background and records use.
 var wakeAnswerWait = 8 * time.Second
 
 // sharedThaw is one thaw in progress: many concurrent calls for the same box thaw it once, and the rest wait.
@@ -69,7 +72,7 @@ var (
 	sharedThaws  = map[string]*sharedThaw{}
 )
 
-// thawShared thaws a box that must be woken first (Box.Asleep): it passes the credits gate like a tenant operation, then thaws (ready; if the reaper is freezing it, waits for that first).
+// thawShared thaws a box that must be woken first (Box.Asleep): it passes the credits gate like a tenant operation, then thaws (ready; if the reaper is freezing it, calls that off or waits for it first, see awake).
 // A box is thawed only once at a time; concurrent callers wait for it.
 // How long they wait follows the caller (the tunnel's 20 seconds, edge's request); the thaw itself is not cut short when a caller gives up.
 // The thaw gets up to thawClaimTTL: moving hosts takes minutes, and a shorter limit would make the following BeginUse time out after the box is up on the new host, so the caller gets an error.
@@ -134,7 +137,7 @@ func (s *Service) WakeFromURL(ctx context.Context, b *Box) (*Box, error) {
 	return s.WakeForPerson(ctx, b, true)
 }
 
-// WakeForPerson is a person wanting this box (the app opening the box, handover or takeover screen, or a browser opening its URL): if frozen (waiting for an in-progress reaper freeze), it passes the credits gate and thaws, and the
+// WakeForPerson is a person wanting this box (the app opening the box, handover or takeover screen, or a browser opening its URL): if frozen (or being frozen, see awake), it passes the credits gate and thaws, and the
 // phones frozen with it come back and attach in the same pass (an iPhone reopens the app that was in the foreground before freezing). touch records one use (wakes from older apps and URLs still count as AI use;
 // app check-ins do not, see personSeenFor). Waking a frozen box always records use: the reaper gives another idle period from the last use.
 // A box woken ahead when the person opened the app (wake_ahead.go) and not used yet also records one: the one a frozen box's wake would have recorded.
@@ -186,7 +189,9 @@ type WakeProgress struct {
 	Phase string `json:"phase,omitempty"`
 	// Phone is the platform (ios, android) of the phone still coming back; set only when Phase is phone.
 	Phone string `json:"phone,omitempty"`
-	// Restoring: the box is archived and being restored from its cold snapshot (Phase is box; a cold boot takes a minute or two, the app says what it is waiting for).
+	// Doing is what the platform is doing with the box while Phase is box: WakeFreezing, WakeThawing, WakeMoving or WakeRestoring.
+	Doing string `json:"doing,omitempty"`
+	// Restoring is Doing being WakeRestoring, for app pages that do not know Doing.
 	Restoring bool `json:"restoring,omitempty"`
 }
 
@@ -197,14 +202,14 @@ func (p WakeProgress) Awake() bool { return p.Phase == "" }
 // and the resume hold (thaw_claimed_until) is released only when all are attached; each phone coming back from frozen has its own attach hold (attach_claimed_until),
 // released when boxd attaches it, whether it came back from a box resume, a reaper retry or an on-demand start.
 func (s *Service) WakeProgress(ctx context.Context, id string) (WakeProgress, error) {
-	status, thawing, phone, err := s.store.WakeState(ctx, id)
+	w, err := s.store.WakeState(ctx, id)
 	if err != nil {
 		return WakeProgress{}, err
 	}
-	p := WakeProgress{Status: status}
-	if status == StatusTerminated || status == StatusClaimed {
+	p := WakeProgress{Status: w.Status}
+	if w.Status == StatusTerminated || w.Status == StatusClaimed {
 		if b, err := s.store.Get(ctx, id); err == nil && (b.Archived() || b.RestoringCold()) {
-			p.Phase, p.Restoring = WakePhaseBox, true
+			p.Phase, p.Doing, p.Restoring = WakePhaseBox, WakeRestoring, true
 			if b.Archived() {
 				p.Status = StatusArchived
 			}
@@ -212,13 +217,23 @@ func (s *Service) WakeProgress(ctx context.Context, id string) (WakeProgress, er
 		}
 	}
 	switch {
-	case status == StatusFrozen:
+	case w.Status == StatusFrozen:
 		p.Phase = WakePhaseBox
-	case status != StatusReady && status != StatusTakeover:
-	case phone != "":
-		p.Phase, p.Phone = WakePhasePhone, phone
-	case thawing:
+	case w.Status != StatusReady && w.Status != StatusTakeover:
+	case w.Phone != "":
+		p.Phase, p.Phone = WakePhasePhone, w.Phone
+	case w.Thawing:
 		p.Phase = WakePhaseBox // the box just turned ready and the resume is still finishing (egress, registry)
+	}
+	if p.Phase == WakePhaseBox {
+		switch {
+		case w.Freezing:
+			p.Doing = WakeFreezing
+		case w.Moving && w.Status == StatusFrozen:
+			p.Doing = WakeMoving
+		default:
+			p.Doing = WakeThawing
+		}
 	}
 	return p, nil
 }
@@ -284,8 +299,8 @@ var wakeProgressEvery = 2 * time.Second
 
 // wake is edge waking a frozen box for someone opening its page in a browser (X-Internal-Token).
 // 200 {status}; credits used up 402 (NoCreditsMessage verbatim, box stays frozen); no such box 404; already reclaimed 410;
-// no host has room 503 {error, reason: no_room/host_starting}; not thawed within wakeAnswerWait 202 {status: frozen, reason: moving}
-// (the thaw still finishes in the background and records use); still starting, stopping and the like return the tenant-operation error (409).
+// no host has room 503 {error, reason: no_room/host_starting}; not awake within wakeAnswerWait 202 {status, reason: freezing/thawing/moving/restoring}
+// (the wake still finishes in the background and records use); still starting, stopping and the like return the tenant-operation error (409).
 func (a *InternalAPI) wake(c *gin.Context) {
 	if !tokenEqual(a.internalToken, c.GetHeader("X-Internal-Token")) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "bad internal token"})
@@ -318,12 +333,16 @@ func (a *InternalAPI) wake(c *gin.Context) {
 	select {
 	case r = <-done:
 	case <-time.After(wakeAnswerWait):
-		// An archived box is being restored from its cold snapshot (a cold boot takes a minute or two); a frozen one is most likely moving hosts.
-		if b.Archived() || b.RestoringCold() {
-			c.JSON(http.StatusAccepted, gin.H{"status": StatusArchived, "reason": WakeRestoring})
+		p, err := a.svc.WakeProgress(ctx, b.ID)
+		if err != nil {
+			WriteError(c, err)
 			return
 		}
-		c.JSON(http.StatusAccepted, gin.H{"status": StatusFrozen, "reason": WakeMoving})
+		reason := p.Doing
+		if reason == "" {
+			reason = WakeThawing // the box is up and its phone still coming back
+		}
+		c.JSON(http.StatusAccepted, gin.H{"status": p.Status, "reason": reason})
 		return
 	}
 	var we *ThawWaitError

@@ -939,7 +939,8 @@ func creditsFrozen(b *Box) bool {
 // errFreezeSkipped: a call came in after the freeze was decided (or the box is no longer ready, or someone else is freezing it); no freeze this round.
 var errFreezeSkipped = errors.New("box was used or changed after the freeze was decided; not freezing it this round")
 
-// freezingTTL is the longest BeginFreeze holds its mark: the cover shot takes up to 10 seconds and hostd's snapshot usually a dozen or so; if the control dies mid-freeze, calls resume after this.
+// freezingTTL is the longest BeginFreeze holds its mark, for the cover shot and saving the folders, and again from CommitFreeze for hostd's snapshot (usually a dozen or so seconds);
+// if the control dies mid-freeze, calls resume after this.
 const freezingTTL = 5 * time.Minute
 
 // freezeIdle is the reaper's idle freeze: only freeze when no call arrived after idleBefore (Store.BeginFreeze checks it on the same row),
@@ -948,7 +949,10 @@ func (s *Service) freezeIdle(ctx context.Context, b *Box, idleBefore time.Time) 
 	return s.freeze(ctx, b, idleBefore, freezeIdleReason, false)
 }
 
-// freeze: diskOnly keeps only the data disk on the host, not the memory (HostdClient.Freeze); for boxes that will boot from that disk again.
+// freeze goes in two steps. First, with the box still running, its poster is taken and its persistent folders are saved, which takes minutes for a big folder: an idle freeze is called off
+// by whoever needs the box meanwhile (awake), who then gets the box as it was (resumeAfterSave). Then CommitFreeze, and hostd pauses the machine and saves its memory:
+// nothing may reach the box in that step, so callers wait for it and thaw the box. A freeze that is not for being idle (stopping the box, credits used up) is never called off.
+// diskOnly keeps only the data disk on the host, not the memory (HostdClient.Freeze); for boxes that will boot from that disk again.
 func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reason string, diskOnly bool) error {
 	if b.PlacementKind != PlacementMicroVM || s.microvm == nil {
 		return userErr(409, "box %s is not a microVM box", b.ID)
@@ -956,25 +960,33 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	if b.Status != StatusReady {
 		return userErr(409, "box %s is %s; only ready boxes freeze", b.ID, b.Status)
 	}
-	ok, err := s.store.BeginFreeze(ctx, b.ID, idleBefore, freezingTTL)
+	canCallOff := reason == freezeIdleReason
+	ok, err := s.store.BeginFreeze(ctx, b.ID, idleBefore, freezingTTL, canCallOff)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errFreezeSkipped
 	}
-	// Once the mark is held, finish: a caller disconnecting must not stop it halfway (cancelled mid-way on the host, the box stays Paused and never answers). At most as long as the mark.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), freezingTTL)
-	defer cancel()
-	frozen := false
+	// Once the mark is held, finish: a caller disconnecting must not stop it halfway (cancelled mid-way on the host, the box stays Paused and never answers). Each step at most as long as the mark.
+	base := context.WithoutCancel(ctx)
+	saveRound, frozen := "", false
 	defer func() {
 		if frozen {
 			return
 		}
-		if err := s.store.EndFreeze(context.WithoutCancel(ctx), b.ID); err != nil {
+		if saveRound != "" {
+			s.resumeAfterSave(base, b, saveRound)
+		}
+		if err := s.store.EndFreeze(base, b.ID); err != nil {
 			log.Printf("[boxes] release freeze claim of %s: %v", b.ID, err)
 		}
 	}()
+	ctx, cancel := context.WithTimeout(base, freezingTTL)
+	defer cancel()
+	if canCallOff {
+		s.cancelWhenCalledOff(ctx, b.ID, cancel)
+	}
 	// Keep a frame before freezing: a frozen box has no stream, so the list and box page would be blank
 	// and people could not tell what the box was doing. If the shot fails, so be it; it must not stop the freeze.
 	// Nothing on screen (boxes running builds or tests): no shot, as it would only be a black desktop and a cursor; the previous one is cleared too so a stale one is not shown.
@@ -996,15 +1008,20 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	// changed ones first have the processes holding their files exit before saving (browser databases and LevelDB corrupt if copied file by file while open); they restart themselves after waking if needed.
 	// Save what the database has attached (including later REST attaches), not the caller's b.Persist. A box that does not answer is frozen without saving: waiting would use up the freeze time.
 	if s.canSavePersist(ctx, b) {
-		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true})
+		saveRound = NewID()
+		s.savePersistAll(ctx, b, persistSaveMode{quiesce: true, ifChanged: true, round: saveRound})
 	}
-	// If someone stopped it while it saved (a stop begun before the lock was taken, not waiting for this freeze), it is not frozen: the stopping side finishes it; frozen, the save they queued
+	cancel()
+	ctx, cancel = context.WithTimeout(base, freezingTTL)
+	defer cancel()
+	// Not frozen if someone called it off, or stopped it while it saved (a stop begun before the lock was taken, not waiting for this freeze): the stopping side finishes it; frozen, the save they queued
 	// in the box would never answer, and they would wait until persistStopLimit
-	cur, err := s.store.Get(ctx, b.ID)
+	ok, err = s.store.CommitFreeze(ctx, b.ID, freezingTTL)
 	if err != nil {
 		return err
 	}
-	if cur.Status != StatusReady {
+	if !ok {
+		log.Printf("[boxes] box %s not frozen: it was needed, or stopped, while its folders were being saved", b.ID)
 		return errFreezeSkipped
 	}
 	if err := s.microvm.Freeze(ctx, b, diskOnly); err != nil {
@@ -1026,6 +1043,25 @@ func (s *Service) freeze(ctx context.Context, b *Box, idleBefore time.Time, reas
 	b.Status = StatusFrozen
 	log.Printf("[boxes] box %s frozen", b.ID)
 	return nil
+}
+
+// cancelWhenCalledOff calls cancel once someone calls off the freeze holding this box (Store.CallOffFreeze, maybe on another control task); it looks until ctx ends.
+func (s *Service) cancelWhenCalledOff(ctx context.Context, id string, cancel context.CancelFunc) {
+	tick := time.NewTicker(freezingPollEvery)
+	go func() {
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if off, err := s.store.FreezeCalledOff(ctx, id); err == nil && off {
+				cancel()
+				return
+			}
+		}
+	}()
 }
 
 // keepPoster takes a shot and keeps it as the box's poster. The app only shows the latest: after recording the new one, delete the previous,
@@ -1293,9 +1329,11 @@ func (s *Service) ready(ctx context.Context, b *Box) error {
 
 // awake: resume if frozen, then the usual operable checks. Changing a box's egress goes only this far (SetBoxEgressResource): the one being replaced need not be attached first.
 // Tool calls that count as use (WithToolCall) record a use first (Store.BeginUse): the reaper recounts idle from this moment, so a running call is never frozen.
-// If the reaper is already freezing it (BeginFreeze held, not done), wait for the freeze and then resume, rather than send the call into a box mid-snapshot.
+// If the reaper is already freezing it (BeginFreeze held, not done), call the freeze off while it is only saving folders and use the box as it is, its phones back from frozen;
+// when the machine itself is being saved, wait for that and then resume, rather than send the call into a box mid-snapshot.
 // The reaper itself (phones still idle) and people's actions in the app do not record use and leave the AI's state unchanged.
 func (s *Service) awake(ctx context.Context, b *Box) error {
+	calledOff := false
 	for {
 		// Archived (or being restored from a cold snapshot): restore first, then continue as an ordinary box (cold.go).
 		// A frozen box can be archived while the thaw below waits for its turn, so this is looked at every time round.
@@ -1334,11 +1372,22 @@ func (s *Service) awake(ctx context.Context, b *Box) error {
 		if used {
 			break
 		}
+		off, err := s.store.CallOffFreeze(ctx, b.ID)
+		if err != nil {
+			return err
+		}
+		calledOff = calledOff || off
 		fresh, err := s.waitFreezing(ctx, b.ID)
 		if err != nil {
 			return err
 		}
 		*b = *fresh
+	}
+	if calledOff && b.Status == StatusReady {
+		// Its phones froze before it did (parkIdleDevices). As in Thaw: finished even if the caller leaves, and this call gets the box with its phones attached.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceThawTimeout+time.Minute)
+		s.thawDevices(dctx, b)
+		cancel()
 	}
 	if err := s.operable(b); err != nil {
 		return s.withSavedWork(ctx, b, err)
@@ -1363,7 +1412,7 @@ func IsToolCall(ctx context.Context) bool {
 // freezingPollEvery: how often a call that meets a freezing box checks whether it is frozen (hostd's snapshot usually takes a dozen or so seconds).
 var freezingPollEvery = time.Second
 
-// waitFreezing waits for the reaper to finish freezing (or give up) and returns the re-read box; called when BeginUse did not record.
+// waitFreezing waits for the reaper to finish freezing (or give up, or let go after the freeze was called off) and returns the re-read box; called when BeginUse did not record.
 // Returns at once when the box is no longer ready (frozen, stopped), and also when the mark expired (the control died mid-freeze).
 func (s *Service) waitFreezing(ctx context.Context, id string) (*Box, error) {
 	for {

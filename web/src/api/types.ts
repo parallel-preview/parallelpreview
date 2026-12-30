@@ -241,8 +241,9 @@ export interface WakeProgress {
   status: string;
   phase?: 'box' | 'phone';
   phone?: 'ios' | 'android' | string;
-  // The box is archived and being restored from the cold snapshot (cold boot, about a minute or two)
-  restoring?: boolean;
+  // What the server is doing with the box while phase is box: freezing (it was just going to sleep; its memory is being saved and it wakes right after),
+  // thawing (resuming where it was), moving (being copied to another host, minutes), restoring (archived, coming back from its cold snapshot, a minute or two)
+  doing?: 'freezing' | 'thawing' | 'moving' | 'restoring';
 }
 
 export type InputMessage =

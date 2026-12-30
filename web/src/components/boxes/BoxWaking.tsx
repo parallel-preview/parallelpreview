@@ -1,10 +1,17 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from '../../i18n/react';
 import { Button } from '../../shell';
-import type { BoxAwake } from '../../lib/boxWake';
+import type { BoxAwake, WakeWait } from '../../lib/boxWake';
 
-// BoxWaking: the panel shown while a box wakes (useBoxAwake's state): what it is waiting for (the box thawing, a host being
-// added, no host able to run this box, the phone coming back) and for how many seconds
+// The texts for what control is doing with the box (WakeWait.doing); resuming it where it was has the plain waking text.
+const DOING_KEYS: Partial<Record<NonNullable<WakeWait['doing']>, [title: string, detail: string]>> = {
+  freezing: ['boxFreezing', 'boxFreezingElapsed'],
+  moving: ['boxMoving', 'boxMovingElapsed'],
+  restoring: ['boxRestoringArchived', 'boxRestoringArchivedElapsed'],
+};
+
+// BoxWaking: the panel shown while a box wakes (useBoxAwake's state): what it is waiting for (the box still going to sleep,
+// thawing or moving to another host, a host being added, no host able to run this box, the phone coming back) and for how many seconds
 // (ticking every second, so it visibly stays alive); if it can't be woken, the reason and a retry. Nothing is required of
 // the person: it switches to the box's screen by itself when ready.
 // frozen and not waking: the person left this page untouched for a long time, check-ins stopped and the box froze as usual;
@@ -37,8 +44,8 @@ export function BoxWaking({ awake, frozen, className = '' }: { awake: BoxAwake; 
   const [title, detail] = wait.host === 'adding' ? ['reviewWakingHostAdding', 'reviewWakingHostAddingElapsed']
     : wait.host === 'none' ? ['reviewWakingNoHost', 'reviewWakingNoHostDetail']
     : wait.phase === 'phone' ? [phone, 'boxWakingPhoneElapsed']
-    : wait.restoring ? ['boxRestoringArchived', 'boxRestoringArchivedElapsed'] : ['reviewWakingBox', 'reviewWakingElapsed'];
-  return <div role="status" className={box} data-testid="box-waking" data-phase={wait.phase} data-host={wait.host || undefined}>
+    : (wait.doing && DOING_KEYS[wait.doing]) || ['reviewWakingBox', 'reviewWakingElapsed'];
+  return <div role="status" className={box} data-testid="box-waking" data-phase={wait.phase} data-doing={wait.doing} data-host={wait.host || undefined}>
     <p className="text-base font-medium">{t(title)}</p>
     <p className="max-w-sm text-sm text-muted-foreground">{t(detail, { seconds })}</p>
   </div>;

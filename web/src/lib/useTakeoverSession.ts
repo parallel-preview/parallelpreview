@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { endpoints } from '../config/api';
 import { api, ApiError } from '../api/client';
-import type { BoxInfo, InputMessage, ScreenInfo, Takeover } from '../api/types';
+import type { BoxInfo, InputMessage, ScreenInfo, Takeover, WakeProgress } from '../api/types';
 import { ScreencastClient } from './screencast';
 import { InputChannel, type InputChannelState } from './inputChannel';
 import { canDecodeH264, H264Player } from './h264Player';
@@ -11,10 +11,17 @@ export type SessionStatus = 'connecting' | 'live' | 'reconnecting' | 'ended' | '
 
 // Before there is a picture, which step the connection is actually stuck on. The three steps match three things really happening:
 // dialing is the WebSocket handshake not yet done; waking is control, having accepted the connection, unfreezing the box and opening its stream
-// (the longest stretch for a frozen box, and before hello, so the client only sees "socket open but no messages");
+// (the longest stretch for a frozen box, and before hello, so the client only sees "socket open but no messages"); freezing, moving and restoring are that
+// stretch when control says the box is still going to sleep, being copied to another host, or coming back from its archive;
 // encoding is the box already sending, waiting for the encoder's first keyframe. phone is the box awake while its frozen phone is still coming back (from control's waking message;
 // an iPhone booting and reopening the app it had before freezing, or Android loading its snapshot, each takes about half a minute); wakePhone is which platform.
-export type ConnectPhase = 'dialing' | 'waking' | 'phone' | 'encoding';
+export type ConnectPhase = 'dialing' | 'waking' | 'freezing' | 'moving' | 'restoring' | 'phone' | 'encoding';
+
+// The step a waking message stands for. A box resuming where it was, or doing something this version has no text for, is just waking.
+export function wakingPhase({ phase, doing }: Pick<WakeProgress, 'phase' | 'doing'>): ConnectPhase {
+  if (phase === 'phone') return 'phone';
+  return doing === 'freezing' || doing === 'moving' || doing === 'restoring' ? doing : 'waking';
+}
 
 // How long the view size (phone rotation, window resize) must settle before telling the box: sending throughout a resize makes the box keep resizing and restarting capture.
 const VIEW_SIZE_DEBOUNCE_MS = 400;
@@ -190,7 +197,7 @@ export function useTakeoverSession(boxId: string, token: string): TakeoverSessio
             return;
           }
           if (message.type === 'waking') {
-            const next: ConnectPhase = message.phase === 'phone' ? 'phone' : 'waking';
+            const next = wakingPhase(message);
             setWakePhone(message.phone || '');
             if (wakePhase.current !== next) {
               wakePhase.current = next;

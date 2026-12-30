@@ -29,6 +29,8 @@ import (
 //     attached elsewhere only after that box ends. When boxd restarts and the box is claimed again, folders already attached to this box are not restored again (the copy in the box is newer).
 //   - Save: on sandbox_stop and before freezing (if changed, programs holding files in the folder are first allowed to exit cleanly), and on POST /v1/boxes/{id}/persist/{name}/save (as is;
 //     programs still writing files should be closed first). If no file name, size or modification time in the folder changed, nothing is uploaded and no program is stopped.
+//     Someone needing the box while it is saved before an idle freeze calls the freeze off: the save stops where it is, the last saved copy stays the current one, and the background
+//     commands and containers it had stopped are started again (resumeAfterSave).
 //   - A frozen box reclaimed by the idle rule (it was saved before freezing), interrupted (machine lost), not answering when stopped or frozen, or not done within persistStopLimit on stop:
 //     it cannot be saved; the last saved copy remains. Account deletion does not save: the folders are deleted with the account.
 //
@@ -48,6 +50,9 @@ const (
 	// has to shut down and the VM be reclaimed; it is also shorter than the reaper's stopDeadline, so the two never reclaim the same box at once.
 	persistStopLimit = 3*time.Minute + 30*time.Second
 )
+
+// persistResumeLimit: the longest resumeAfterSave may take: the longest wait persistSaveScript gives a program to end, and some seconds to start what it ended again. Within calledOffTTL.
+const persistResumeLimit = 60 * time.Second
 
 // persistAnswerTimeout: before saving folders on stop or freeze, how long to wait at most for the box to answer (canSavePersist; tests shorten it).
 var persistAnswerTimeout = 10 * time.Second
@@ -201,13 +206,18 @@ printf '{"bytes":%s}\n' "$(du -sb "$dir" | cut -f1)"
 // While a program is creating and deleting files, find returns 1 when an entry vanishes midway; those are gone anyway and do not count as a failure. A find without -printf also returns 1
 // with an empty list, which would then count as unchanged every time, so it is tried once at the start and fails the save if unsupported.
 // One save per folder at a time, a later one waits for the earlier: the packing tar holds the files open too, and a later save would take it for a program to stop.
-// A save cut off midway (timeout, the control stopping it gone) is killed as a whole process group, the trap does not run, and the half-packed file stays on the box's disk: it is cleared before the next save.
+// A save cut off midway (timeout, called off, the control stopping it gone) is killed as a whole process group, the trap does not run, and the half-packed file stays on the box's disk:
+// persistResumeScript clears it when the box goes on running, otherwise the next save does.
+// With PSBX_PERSIST_ROUND (a freeze, which may not go through), each program asked to end is written to /persist/.ended-<round> as pid:deadline:container:job:name, for persistResumeScript;
+// job is the sandbox_exec command it belongs to (PSBX_JOB_ID, which boxd gives every command and its children inherit).
 const persistSaveScript = `set -euo pipefail
 dir="/persist/$PSBX_PERSIST_NAME"
 if [ ! -d "$dir" ]; then echo '{"missing":true}'; exit 0; fi
 exec 9>"/persist/.save-$PSBX_PERSIST_NAME.lock"
 flock 9
 rm -rf "/persist/.save-$PSBX_PERSIST_NAME".??????
+round="${PSBX_PERSIST_ROUND:-}"
+if [ -n "$round" ]; then find /persist -maxdepth 1 -name '.ended-*' ! -name ".ended-$round" -delete; fi
 find "$dir" -maxdepth 0 -printf ''
 manifest() { (cd "$dir" && { find . -printf '%P\t%y\t%s\t%T@\t%m\n' || true; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
 # processes holding (or working in) files that match these conditions
@@ -247,10 +257,21 @@ look_around() {
     if [ -n "$p" ]; then browsers[$p]=INT; else others+=("$pid"); fi
   done
 }
+# the container a process runs in, the job it belongs to, and its name
+container_of() { { grep -oE '[0-9a-f]{64}' "/proc/$1/cgroup" | tail -n 1; } 2>/dev/null || true; }
+job_of() { { tr '\0' '\n' <"/proc/$1/environ" | sed -n 's/^PSBX_JOB_ID=//p' | tail -n 1 | tr -cd 'a-z0-9'; } 2>/dev/null || true; }
+name_of() { { tr -cd 'A-Za-z0-9._-' <"/proc/$1/comm"; } 2>/dev/null || true; }
 # ask these processes to end: SIGINT for browsers, SIGTERM for the rest; wait at most $1 seconds, then SIGKILL
 ask() {
-  local halves=$(($1 * 2)) left pid i p; shift
-  for pid; do kill -"${browsers[$pid]:-TERM}" "$pid" 2>/dev/null || true; done
+  local halves=$(($1 * 2)) limit=$((EPOCHSECONDS + $1)) left pid i p asked; shift
+  for pid; do
+    if [ -n "$round" ]; then
+      asked="$pid:$limit:$(container_of "$pid"):$(job_of "$pid"):$(name_of "$pid")"
+      # one that left by itself before it was asked is not on the list
+      if [ -e "/proc/$pid" ]; then printf '%s\n' "$asked" >>"/persist/.ended-$round"; fi
+    fi
+    kill -"${browsers[$pid]:-TERM}" "$pid" 2>/dev/null || true
+  done
   for ((i = 0; i < halves; i++)); do
     left=" "
     # processes that exited but were not reaped yet (zombies) count as gone
@@ -299,6 +320,48 @@ curl -fsS --retry 3 --retry-delay 2 --max-time 1800 -X PUT -T "$stage/a.tgz" "$P
 printf '{"sha256":"%s","bytes":%s,"manifest":"%s"}\n' "$sha" "$bytes" "$m"
 `
 
+// persistResumeScript lets a box go on after a freeze that did not go through. It ends what is left of that round's save (everything it runs has PSBX_PERSIST_ROUND in its environment;
+// this script has the round under another name), clears half-packed files, except of a folder another save holds, waits for the programs that were asked to end
+// (SIGKILL after the time persistSaveScript gave them), and starts the containers that ended with them again. It prints them all: {"ended":[{"job","name"}, {"container","started"}]}.
+const persistResumeScript = `set -uo pipefail
+round="$PSBX_PERSIST_RESUME"
+for ((i = 0; i < 30; i++)); do
+  left=$(grep -lasF -- "PSBX_PERSIST_ROUND=$round" /proc/[0-9]*/environ | cut -d/ -f3)
+  [ -n "$left" ] || break
+  # shellcheck disable=SC2086
+  kill -KILL $left 2>/dev/null
+  sleep 0.1
+done
+for lock in /persist/.save-*.lock; do
+  [ -e "$lock" ] || continue
+  name=${lock#/persist/.save-}; name=${name%.lock}
+  (flock -n 9 || exit 0; rm -rf "/persist/.save-$name".??????) 9>"$lock"
+done
+alive() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null); s=${s##*) }; s=${s%% *}; [ -n "$s" ] && [ "$s" != Z ]; }
+ended=""
+declare -A containers=()
+if [ -f "/persist/.ended-$round" ]; then
+  while IFS=: read -r pid limit container job name; do
+    while alive "$pid"; do
+      if [ "$EPOCHSECONDS" -ge "$limit" ]; then kill -KILL "$pid" 2>/dev/null; fi
+      sleep 0.1
+    done
+    if [ -n "$container" ]; then containers[$container]=$name; else ended="$ended,{\"job\":\"$job\",\"name\":\"$name\"}"; fi
+  done <"/persist/.ended-$round"
+  rm -f "/persist/.ended-$round"
+fi
+# a container goes on running when its main program was not among those stopped, or Docker has started it again
+up() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+for c in "${!containers[@]}"; do
+  for ((i = 0; i < 15; i++)); do up "$c" || break; sleep 0.2; done
+  if up "$c"; then continue; fi
+  label=$(docker inspect -f '{{.Name}}' "$c" 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+  if timeout 20 docker start "$c" >/dev/null 2>&1; then started=true; else started=false; fi
+  ended="$ended,{\"container\":\"${label:-${containers[$c]}}\",\"started\":$started}"
+done
+printf '{"ended":[%s]}\n' "${ended#,}"
+`
+
 // persistExec runs control's own command inside the box (not an agent step, not recorded, runs even while a person has taken
 // over) and decodes the JSON on the last output line.
 func (s *Service) persistExec(ctx context.Context, b *Box, script, note string, env map[string]string, out any) error {
@@ -343,10 +406,11 @@ func (s *Service) restorePersist(ctx context.Context, b *Box, f *PersistFolder) 
 }
 
 // persistSaveMode is how to save: quiesce first makes programs holding files in the folder exit (stopping the box);
-// ifChanged uploads nothing if unchanged.
+// ifChanged uploads nothing if unchanged. round names the freeze it is for, which may not go through: resumeAfterSave with the same round then lets the box go on.
 type persistSaveMode struct {
 	quiesce   bool
 	ifChanged bool
+	round     string
 }
 
 // savePersist saves one folder in the box as a new copy and returns the saved folder (the existing one if unchanged).
@@ -370,6 +434,9 @@ func (s *Service) savePersist(ctx context.Context, b *Box, name string, mode per
 	if mode.ifChanged && f.ObjectKey != "" {
 		env["PSBX_PERSIST_IF_CHANGED"] = "1"
 	}
+	if mode.round != "" {
+		env["PSBX_PERSIST_ROUND"] = mode.round
+	}
 	var out struct {
 		SHA256    string `json:"sha256"`
 		Bytes     int64  `json:"bytes"`
@@ -379,8 +446,12 @@ func (s *Service) savePersist(ctx context.Context, b *Box, name string, mode per
 		TooLarge  bool   `json:"tooLarge"`
 	}
 	if err := s.persistExec(ctx, b, persistSaveScript, "Save persistent folder "+name, env, &out); err != nil {
+		// Cut off after the upload, the new copy is on S3 with nothing pointing at it
+		_ = s.artifacts.Delete(context.WithoutCancel(ctx), key)
 		return nil, fmt.Errorf("save persistent folder %q of box %s: %w", name, b.ID, err)
 	}
+	// Uploaded: record it even if the freeze it was for is called off right now
+	ctx = context.WithoutCancel(ctx)
 	switch {
 	case out.Unchanged:
 		return f, nil
@@ -434,7 +505,9 @@ func (s *Service) canSavePersist(ctx context.Context, b *Box) bool {
 		}
 		select {
 		case <-ctx.Done():
-			log.Printf("[persist] box %s does not answer, its folders keep their last saved copies: %v", b.ID, err)
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				log.Printf("[persist] box %s does not answer, its folders keep their last saved copies: %v", b.ID, err)
+			}
 			return false
 		case <-time.After(time.Second):
 		}
@@ -459,8 +532,112 @@ func (s *Service) savePersistAll(ctx context.Context, b *Box, mode persistSaveMo
 		if _, err := s.savePersist(ctx, b, f.Name, mode); err != nil {
 			log.Printf("[persist] box %s: %v", b.ID, err)
 		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return // the freeze it was for was called off
+		}
 	}
 }
+
+// resumeAfterSave lets a box go on running after a freeze that did not go through (called off, or the host could not freeze it) had begun to save its folders: it ends what is left of the save,
+// and starts again the containers and background commands the save had stopped, as they were started. What it does not start again (a program of a foreground command, or started by the person
+// on the screen, or one of several programs of a command that goes on) is named on the box's timeline. Call it while the box is still held (before EndFreeze): whoever is waiting then finds its servers running, and no call starts one twice.
+func (s *Service) resumeAfterSave(ctx context.Context, b *Box, round string) {
+	ctx, cancel := context.WithTimeout(ctx, persistResumeLimit)
+	defer cancel()
+	if cur, err := s.store.Get(ctx, b.ID); err != nil || cur.Status != StatusReady {
+		return // being stopped: whoever stops it saves the folders again
+	}
+	var out struct {
+		Ended []struct {
+			Job       string `json:"job"`
+			Name      string `json:"name"`
+			Container string `json:"container"`
+			Started   bool   `json:"started"`
+		} `json:"ended"`
+	}
+	if err := s.persistExec(ctx, b, persistResumeScript, "Go on after saving persistent folders", map[string]string{"PSBX_PERSIST_RESUME": round}, &out); err != nil {
+		log.Printf("[persist] box %s goes on running, but what saving its folders stopped is unknown: %v", b.ID, err)
+		return
+	}
+	if len(out.Ended) == 0 {
+		return
+	}
+	jobs := map[string]ProcStatus{}
+	for deadline := time.Now().Add(jobEndWait); ; {
+		procs, _, err := s.boxd.Procs(ctx, b, b.BoxToken, -1)
+		if err != nil {
+			log.Printf("[persist] box %s: list its background commands: %v", b.ID, err)
+			return
+		}
+		running := false
+		for _, p := range procs {
+			jobs[p.BgID] = p
+		}
+		for _, e := range out.Ended {
+			running = running || jobs[e.Job].Running
+		}
+		// A command goes on running when only some of its programs were stopped, such as a script that starts its server again by itself: it is left to do so
+		if !running || !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(jobEndPoll):
+		}
+	}
+	var ended []ProcStatus
+	var restarted, not, left []string
+	seen := map[string]bool{}
+	for _, e := range out.Ended {
+		if e.Container != "" {
+			if e.Started {
+				restarted = append(restarted, "container "+e.Container)
+			} else {
+				not = append(not, "container "+e.Container)
+			}
+			continue
+		}
+		p, ok := jobs[e.Job]
+		key := e.Job
+		if !ok || p.Running {
+			key += ":" + e.Name
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		switch {
+		case !ok:
+			not = append(not, e.Name)
+		case p.Running:
+			left = append(left, fmt.Sprintf("%s of %q", e.Name, jobLabel(p)))
+		default:
+			ended = append(ended, p)
+		}
+	}
+	again, failed := s.rerun(ctx, b, ended, "restart after its files were being saved")
+	restarted, not = append(restarted, again...), append(not, failed...)
+	var did []string // what is still missing first: a long line is cut at its end
+	if len(not) > 0 {
+		did = append(did, "stopped to save its folders and not restarted: "+strings.Join(not, ", "))
+	}
+	if len(left) > 0 {
+		did = append(did, "left to its command: "+strings.Join(left, ", "))
+	}
+	if len(restarted) > 0 {
+		did = append(did, "restarted: "+strings.Join(restarted, ", "))
+	}
+	summary := "went on instead of freezing; " + strings.Join(did, "; ")
+	s.recordNow(ctx, b, eventFields{Kind: EventStart, Summary: summary})
+	log.Printf("[persist] box %s %s", b.ID, summary)
+}
+
+// jobEndWait: how long a command is given to end after the programs it ran were stopped, looked at every jobEndPoll.
+const (
+	jobEndWait = 3 * time.Second
+	jobEndPoll = 200 * time.Millisecond
+)
 
 // detachPersistAll is cleanup when a box ends: detaches all its folders (saving already happened on stop).
 func (s *Service) detachPersistAll(ctx context.Context, b *Box) {

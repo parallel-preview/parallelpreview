@@ -70,7 +70,7 @@ func TestReaperLeavesBoxesBeingFrozenAgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := h.store.BeginFreeze(ctx, freezing.ID, time.Time{}, time.Minute); err != nil || !ok {
+	if ok, err := h.store.BeginFreeze(ctx, freezing.ID, time.Time{}, time.Minute, true); err != nil || !ok {
 		t.Fatalf("begin freeze: %v %v", ok, err)
 	}
 	r.checkMicroVM(ctx, []*Box{stale(freezing)}, time.Now())
